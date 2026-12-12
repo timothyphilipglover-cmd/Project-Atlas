@@ -167,3 +167,35 @@ inspection command.
 - Smoke (`--as-of 2025-06-30T23:00:00Z`): 11 assets → 55 forecasts, all NO_ACTION
   (gate unvalidated), `probability_up` empty, ranges and evidence present, 6 screening
   candidates; revision created as a linked new record and the original unchanged.
+
+---
+
+## Milestone 4 — Backtesting and controlled learning (Prompt 04) ✅
+- `evaluation/outcomes.py`: resolves forecasts at their recorded endpoint only (exact
+  session, same provider); statuses `resolved|missing|invalidated|abstained`; grace period
+  before "missing"; neutral predictions/outcomes scored separately; outcomes and
+  invalidations immutable. `mi outcomes`.
+- `evaluation/splits.py`: chronological purged split and expanding walk-forward folds;
+  `assert_no_overlap` fails loudly if any label could reach a later segment.
+- `evaluation/metrics.py`: accuracy + Wilson CI, precision/recall, confusion matrix,
+  FP/FN, coverage, Brier, log loss, 10-bin reliability + calibration error; segments
+  under 200 scored samples are flagged SPARSE.
+- `evaluation/learned.py`: pure-Python L2 logistic regression (train-only standardisation,
+  deterministic) + Platt calibrator fitted on validation only.
+- `evaluation/harness.py`: per class × horizon: as-of samples → purged split → fit →
+  calibrate → validation/test metrics for 2 baselines and raw/calibrated candidates,
+  **matched-sample** comparison vs persistence, run manifest (code/data version, splits,
+  seed), candidate registered, never promoted; `drift_report` (informational).
+- `evaluation/registry.py`: predeclared `PROMOTION_CRITERIA` stored on every run before
+  results; promotion needs an explicit human approver AND satisfied criteria; rollback
+  re-activates a previous version and revokes the promotion. Engine resolver: active model
+  (baseline until a promotion) + shadow candidates; models are scoped to their class and
+  horizon and abstain outside it.
+- CLI: `mi evaluate run|results`, `mi outcomes`, `mi models list|promote|rollback`,
+  `mi accuracy`, `mi drift`. Migration `0005_evaluation`.
+- Observed (fixture data, `--as-of 2025-06-30T23:00:00Z`): stock h1 → 1964 samples
+  (train 1176 / val 391 / test 393), test accuracy 0.539 (CI 0.490–0.588), coverage 1.0,
+  Brier 0.2495, calibration error 0.0028, vs persistence 0.4911 on 393 matched samples.
+  Crypto h3 → 490 test samples, 0.504 vs 0.498. **These are synthetic-data results and
+  are not evidence of predictive skill.** Tests prove later rows cannot change earlier
+  features and that purged splits cannot leak overlapping labels.

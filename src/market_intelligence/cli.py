@@ -273,10 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--file", help=f"CSV file (default: {SAMPLE_ASSETS.name})")
     load.add_argument("--approve", action="store_true")
     load.set_defaults(fn=cmd_fixtures_load)
-    from . import cli_forecast, cli_data
+    from . import cli_data, cli_eval, cli_forecast
 
     cli_data.register(sub)
     cli_forecast.register(sub)
+    cli_eval.register(sub)
     return p
 
 
