@@ -81,6 +81,23 @@ class AlertsSection:
 
 
 @dataclass(frozen=True)
+class SimSection:
+    starting_balance: float = 100000.0
+    fees_bps: float = 5.0
+    spread_bps: float = 4.0
+    slippage_bps: float = 3.0
+    benchmark_asset_id: str = ""
+    max_position_pct: float = 20.0
+
+
+@dataclass(frozen=True)
+class UISection:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    refresh_seconds: int = 60
+
+
+@dataclass(frozen=True)
 class ServiceSection:
     ingest_interval_minutes: int = 15
     analysis_interval_minutes: int = 60
@@ -119,6 +136,8 @@ SECTIONS: dict[str, type] = {
     "providers": ProvidersSection,
     "alerts": AlertsSection,
     "service": ServiceSection,
+    "sim": SimSection,
+    "ui": UISection,
     "research": ResearchSection,
     "ai": AISection,
 }
@@ -134,6 +153,8 @@ class Config:
     providers: ProvidersSection = ProvidersSection()
     alerts: AlertsSection = AlertsSection()
     service: ServiceSection = ServiceSection()
+    sim: SimSection = SimSection()
+    ui: UISection = UISection()
     research: ResearchSection = ResearchSection()
     ai: AISection = AISection()
     source: Path | None = None
@@ -301,6 +322,18 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("service.tick_seconds", "must be between 10 and 3600")
     if not 1 <= sv.assets_per_tick <= 50:
         raise ConfigError("service.assets_per_tick", "must be between 1 and 50 (bounded work)")
+    sim = cfg.sim
+    if sim.starting_balance <= 0:
+        raise ConfigError("sim.starting_balance", "must be positive (hypothetical balance)")
+    for field in ("fees_bps", "spread_bps", "slippage_bps"):
+        if not 0 <= getattr(sim, field) <= 200:
+            raise ConfigError(f"sim.{field}", "must be between 0 and 200 bps")
+    if not 0 < sim.max_position_pct <= 100:
+        raise ConfigError("sim.max_position_pct", "must be between 0 and 100 (no leverage)")
+    if cfg.ui.host not in ("127.0.0.1", "localhost", "::1"):
+        raise ConfigError("ui.host", "the dashboard binds to loopback only")
+    if not 1024 <= cfg.ui.port <= 65535:
+        raise ConfigError("ui.port", "must be between 1024 and 65535")
     if cfg.alerts.enabled:
         raise ConfigError(
             "alerts.enabled", "alerts stay disabled until research gates are validated"

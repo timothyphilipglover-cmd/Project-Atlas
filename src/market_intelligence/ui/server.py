@@ -1,0 +1,395 @@
+"""Local, loopback-only dashboard (stdlib http.server).
+
+Read paths render stored data only — no fabricated values. A few POST actions
+(pause/resume the background service, run one analysis, close a simulated
+position, save view preferences) require a per-process action token embedded in
+every form. The UI never starts or stops the service process, so closing the
+browser cannot stop monitoring.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import threading
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from ..alerts.engine import AlertConfig
+from ..clock import Clock, parse_utc, utc_iso
+from ..config import Config
+from ..data.store import assess_freshness, load_series, preferred_provider
+from ..analysis.features import feature_table, snapshot
+from ..analysis.context import regimes
+from ..db import connect, migrate_database
+from ..forecasts.store import latest_forecasts
+from ..paths import db_path
+from ..portfolio import ledger
+from ..registry import AssetKey
+from ..service import health
+from ..service.scheduler import Service
+from . import render as R
+
+
+class Dashboard:
+    def __init__(self, data_dir, config: Config, clock: Clock | None = None):
+        self.data_dir = data_dir
+        self.config = config
+        self.clock = clock or Clock()
+        self.token = secrets.token_urlsafe(16)
+
+    # -- database ------------------------------------------------------------
+    def conn(self) -> sqlite3.Connection:
+        c = connect(db_path(self.data_dir))
+        migrate_database(c)
+        return c
+
+    # -- settings ------------------------------------------------------------
+    def prefs(self, conn) -> dict:
+        rows = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM app_settings")}
+        return {"class_filter": rows.get("class_filter", "all"), "state_filter": rows.get("state_filter", "all")}
+
+    def save_prefs(self, conn, values: dict) -> None:
+        now = utc_iso(self.clock.now())
+        for key in ("class_filter", "state_filter"):
+            if key in values:
+                conn.execute("INSERT INTO app_settings (key, value, updated_at) VALUES (?,?,?)"
+                             " ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                             (key, str(values[key])[:40], now))
+
+    # -- pages ---------------------------------------------------------------
+    def overview(self, conn) -> str:
+        now = self.clock.now()
+        prefs = self.prefs(conn)
+        assets = conn.execute("SELECT * FROM assets WHERE status='active' ORDER BY asset_class, symbol").fetchall()
+        latest = {(f["asset_id"], f["horizon"]): f for f in latest_forecasts(conn, limit=500)}
+        rows = []
+        for a in assets:
+            if prefs["class_filter"] != "all" and a["asset_class"] != prefs["class_filter"]:
+                continue
+            states = [latest[(a["asset_id"], h)] for h in range(1, 6) if (a["asset_id"], h) in latest]
+            if prefs["state_filter"] != "all" and not any(s["research_state"] == prefs["state_filter"] for s in states):
+                continue
+            f1 = latest.get((a["asset_id"], 1))
+            key = AssetKey.from_id(a["asset_id"])
+            fresh = assess_freshness(conn, key, now, self.config.providers.enabled,
+                                     self.config.data.stale_after_periods)
+            last = conn.execute("SELECT close, observed_at, is_synthetic FROM observations WHERE asset_id=?"
+                                " ORDER BY observed_at DESC LIMIT 1", (a["asset_id"],)).fetchone()
+            rows.append([
+                f'<a href="/asset?asset_id={a["asset_id"]}">{R.esc(a["asset_id"])}</a>'
+                + (" " + R.synthetic_badge(last["is_synthetic"]) if last else ""),
+                R.esc(a["asset_class"]),
+                R.esc(last["close"]) if last else '<span class="muted">no data</span>',
+                f'{R.esc(fresh.state)} <span class="k">({R.esc(fresh.data_status or "—")})</span>',
+                R.esc(f1["research_state"]) if f1 else '<span class="muted">not analysed</span>',
+                R.esc(f1["predicted_direction"]) if f1 else "—",
+                R.esc(f1["probability_status"]) if f1 else "—",
+            ])
+        s = ledger.summary(conn, now, self.config.data.stale_after_periods)
+        portfolio = (f'equity {R.fmt_money(s.get("equity"))} · return {R.fmt_pct(s.get("total_return"))} '
+                     f'· exposure {R.fmt_num(s.get("exposure_pct"))}%') if s.get("initialised") else \
+            '<span class="muted">no paper account initialised</span>'
+        health_snap = health.snapshot(conn, self.data_dir, self.config)
+        alerts = conn.execute("SELECT count(*), coalesce(sum(delivered),0) FROM alerts").fetchone()
+        body = (
+            '<h1>Overview</h1><div class="grid">'
+            + R.card("Watchlist", str(health_snap["counts"]["assets_active"]),
+                     [f'cap {self.config.watchlist.max_assets} stocks + crypto combined'], tag="paper")
+            + R.card("Latest states", str(sum(1 for f in latest.values() if f["research_state"].startswith("STRONG"))),
+                     ["strong labels require a validated gate"])
+            + R.card("Paper portfolio", None, [portfolio], tag="simulation")
+            + R.card("Alerts", f"{alerts[0]}", [f"{alerts[1]} delivered",
+                                                "disabled" if not self.config.alerts.enabled else "enabled"])
+            + R.card("Background", "paused" if health_snap["paused"] else "active",
+                     [f'last tick {R.when(health_snap["last_tick"])}'])
+            + "</div>"
+            + '<h2>Watchlist</h2>'
+            + R.table(["Asset", "Class", "Last close", "Freshness", "State (h1)", "Direction", "Probability"],
+                      rows)
+            + '<p class="k">Synthetic rows are demo data, not market prices. "not analysed" means no forecast '
+              'exists yet; it is not a signal.</p>')
+        return R.page("Overview", body)
+
+    def asset(self, conn, asset_id: str) -> str:
+        now = self.clock.now()
+        key = AssetKey.from_id(asset_id)
+        a = conn.execute("SELECT * FROM assets WHERE asset_id=?", (key.asset_id,)).fetchone()
+        if a is None:
+            return R.page("Unknown asset", '<h1>Unknown asset</h1><p class="empty">Not in the registry.</p>')
+        provider = preferred_provider(conn, key.asset_id, self.config.providers.enabled)
+        bars = load_series(conn, key.asset_id, provider, now) if provider else []
+        fresh = assess_freshness(conn, key, now, self.config.providers.enabled,
+                                 self.config.data.stale_after_periods)
+        ch = R.sparkline([b.close for b in bars[-120:]]) if bars else '<p class="empty">No observations.</p>'
+        feats = ""
+        if len(bars) >= 60:
+            table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
+            snap = snapshot(bars, table, len(bars) - 1)
+            reg = regimes(table, bars, len(bars) - 1)
+            feats = R.table(["Feature", "Value", "Group"], [
+                [R.esc(name), R.esc(R.fmt_num(val, 4) if val is not None else None), R.esc(missing)]
+                for (name, val), missing in zip(snap.values.items(), [
+                    "missing" if v is None else "" for v in snap.values.values()])]) \
+                + f'<p class="k">Regime: {R.esc(json.dumps(reg))}</p>'
+        forecasts = latest_forecasts(conn, key.asset_id, limit=10)
+        frows = [[R.esc(f"h{f['horizon']} {f['horizon_unit']}"), R.esc(f["predicted_direction"]),
+                  R.esc(f["probability_status"]),
+                  R.esc(R.fmt_num(f["probability_up"], 3) if f["probability_up"] is not None else "not calibrated"),
+                  R.esc(f["research_state"]), R.esc("; ".join(f.json("evidence_json") or [])[:220]),
+                  R.esc("; ".join(f.json("counter_evidence_json") or [])[:160]),
+                  R.esc(json.dumps(f.json("invalidation_json"))[:160]),
+                  R.esc(f["endpoint_session"])] for f in forecasts]
+        body = (f'<h1>{R.esc(key.asset_id)} {R.synthetic_badge(bars[0].is_synthetic if bars else False)}</h1>'
+                f'<div class="grid">'
+                + R.card("Metadata", None, [f"class {a['asset_class']} · venue {a['venue']} · quote {a['quote_currency']}",
+                                            f"name {a['name'] or '—'} · source {a['source']}"])
+                + R.card("Provenance", provider or "none",
+                         [f"freshness {fresh.state} · {fresh.data_status or '—'}",
+                          f"calendar {fresh.calendar} ({fresh.calendar_note})",
+                          f"latest {fresh.latest_session or '—'} · behind {fresh.sessions_behind}"])
+                + "</div>"
+                + "<h2>Price (stored observations)</h2>" + ch
+                + "<h2>Forecasts (1–5 horizons)</h2>"
+                + R.table(["Horizon", "Direction", "Probability", "p(up)", "State", "Evidence",
+                           "Counter-evidence", "Invalidation", "Endpoint"], frows)
+                + "<h2>Indicators (latest, as-of)</h2>" + (feats or '<p class="empty">Insufficient history.</p>'))
+        return R.page(key.asset_id, body)
+
+    def accuracy(self, conn) -> str:
+        rows = conn.execute(
+            "SELECT f.asset_class, f.horizon, f.model_id, f.predicted_direction, o.realized_direction,"
+            " f.probability_up FROM forecasts f JOIN forecast_outcomes o ON o.forecast_id=f.forecast_id"
+            " WHERE o.status='resolved'").fetchall()
+        from ..evaluation.metrics import Scored, score
+
+        groups: dict = {}
+        for r in rows:
+            groups.setdefault((r["asset_class"], r["horizon"], r["model_id"]), []).append(
+                Scored(r["predicted_direction"], r["realized_direction"], r["probability_up"]))
+        out = []
+        for (cls, h, model), preds in sorted(groups.items()):
+            rep = score(preds)
+            out.append([R.esc(cls), R.esc(h), R.esc(model), R.esc(R.fmt_num(rep.accuracy, 3)),
+                        R.esc(str(rep.accuracy_ci) if rep.accuracy_ci else None), R.esc(rep.evaluated),
+                        R.esc(R.fmt_num(rep.coverage, 2)), R.esc(R.fmt_num(rep.brier, 4)),
+                        R.esc(R.fmt_num(rep.calibration_error, 4)),
+                        "SPARSE" if rep.sparse else "ok"])
+        evals = conn.execute("SELECT run_id, created_at, asset_class, horizon, samples, status, criteria_json"
+                             " FROM evaluation_runs ORDER BY created_at DESC LIMIT 20").fetchall()
+        body = ('<h1>Accuracy</h1><p class="k">Directional accuracy of resolved forecasts. Neutral outcomes are '
+                'excluded and reported separately; sparse segments must not be interpreted.</p>'
+                + R.table(["Class", "H", "Model", "Accuracy", "95% CI", "Scored", "Coverage", "Brier",
+                           "Calib. error", "Samples"], out)
+                + "<h2>Evaluation runs (walk-forward, purged)</h2>"
+                + R.table(["Run", "When", "Class", "H", "Samples", "Status"],
+                          [[R.esc(e["run_id"]), R.when(e["created_at"]), R.esc(e["asset_class"]), R.esc(e["horizon"]),
+                            R.esc(e["samples"]), R.esc(e["status"])] for e in evals]))
+        return R.page("Accuracy", body)
+
+    def portfolio(self, conn) -> str:
+        s = ledger.summary(conn, self.clock.now(), self.config.data.stale_after_periods)
+        if not s.get("initialised"):
+            return R.page("Paper portfolio", '<h1>Paper portfolio</h1><p class="empty">No paper account '
+                                             'initialised. Run <code>mi sim init</code>.</p>')
+        eq = [e["equity"] for e in conn.execute("SELECT equity FROM sim_equity ORDER BY session_date")]
+        body = ('<h1>Paper portfolio <span class="tag">simulation</span></h1>'
+                '<div class="grid">'
+                + R.card("Equity", R.fmt_money(s["equity"]),
+                         [f"start {R.fmt_money(s['starting_balance'])} · return {R.fmt_pct(s['total_return'])}",
+                          f"drawdown {R.fmt_pct(-s['drawdown'])}"])
+                + R.card("Cash", R.fmt_money(s["cash"]), [f"positions {R.fmt_money(s['positions_value'])}",
+                                                          f"exposure {R.fmt_num(s['exposure_pct'])}%"])
+                + R.card("P&L", R.fmt_money(s["realised"] + s["unrealised"]),
+                         [f"realised {R.fmt_money(s['realised'])}", f"unrealised {R.fmt_money(s['unrealised'])}"])
+                + R.card("Costs", None, [f"fees {s['costs']['fees_bps']} bps · spread {s['costs']['spread_bps']} bps",
+                                         f"slippage {s['costs']['slippage_bps']} bps"])
+                + "</div>"
+                + "<h2>Equity</h2>" + (R.sparkline(eq) if len(eq) >= 2 else '<p class="empty">No equity history yet.</p>')
+                + "<h2>Open positions</h2>"
+                + R.table(["Asset", "Qty", "Entry", "Mark", "Value", "Unrealised", "Note"], [
+                    [R.esc(p["asset_id"]), R.esc(R.fmt_num(p["qty"])), R.esc(R.fmt_num(p["entry_price"], 4)),
+                     R.esc(R.fmt_num(p["mark_price"], 4)), R.esc(R.fmt_money(p["market_value"])),
+                     R.esc(R.fmt_money(p["unrealised_pnl"])), R.esc(p["note"] or None)]
+                    for p in s["positions"]])
+                + "<h2>Closed positions</h2>"
+                + R.table(["Asset", "Entry", "Exit", "Realised", "Forecast"], [
+                    [R.esc(p["asset_id"]), R.esc(p["entry_session"]), R.esc(p["exit_session"]),
+                     R.esc(R.fmt_money(p["realized_pnl"])), R.esc(p["forecast_id"])]
+                    for p in conn.execute("SELECT * FROM sim_positions WHERE status='closed'"
+                                          " ORDER BY id DESC LIMIT 50")])
+                + f'<p class="k">{R.esc(s["note"])}. Benchmark: '
+                + (R.esc(f'{s["benchmark"]["return"]:+.2%} ({s["benchmark"]["asset_id"]})')
+                   if s["benchmark"].get("available") else "unavailable (none configured)") + "</p>")
+        return R.page("Paper portfolio", body)
+
+    def traders(self, conn) -> str:
+        imports = conn.execute("SELECT * FROM trader_imports ORDER BY id DESC LIMIT 20").fetchall()
+        studies = conn.execute("SELECT * FROM trader_studies ORDER BY id DESC LIMIT 20").fetchall()
+        body = ('<h1>Traders <span class="tag">research only</span></h1>'
+                '<p class="k">Manually selected traders only. No ranking, no copying, no orders. Derived '
+                'features stay inactive until independently validated.</p>'
+                + R.table(["Trader", "Source", "Imported", "Accepted", "Rejected"], [
+                    [R.esc(i["trader_id"]), R.esc(i["source"]), R.when(i["imported_at"]),
+                     R.esc(i["rows_accepted"]), R.esc(i["rows_rejected"])] for i in imports])
+                + "<h2>Studies</h2>"
+                + R.table(["Trader", "Status", "Summary"], [
+                    [R.esc(s["trader_id"]), R.esc(s["feature_status"]),
+                     R.esc(json.dumps({k: json.loads(s["payload_json"]).get(k) for k in
+                                       ("trades", "closed_trades", "win_rate_closed")}))] for s in studies[:10]])
+                + '<p class="k">Selection bias applies: chosen traders, incomplete histories, survivorship.</p>')
+        return R.page("Traders", body)
+
+    def settings(self, conn) -> str:
+        prefs = self.prefs(conn)
+        c = self.config
+        rows = [
+            ["watchlist.max_assets", str(c.watchlist.max_assets), "hard cap 50 (combined)"],
+            ["providers.enabled", ", ".join(c.providers.enabled), "fixture = synthetic; legend inactive"],
+            ["service intervals (min)", f"ingest {c.service.ingest_interval_minutes}, analysis "
+                                        f"{c.service.analysis_interval_minutes}", "background service"],
+            ["resource reduction", f"battery {c.service.reduce_on_battery}, memory {c.service.reduce_on_memory_pressure}", ""],
+            ["alerts", "enabled" if c.alerts.enabled else "disabled", f"cooldown {c.alerts.cooldown_minutes} min"],
+            ["AI", f"ollama {'on' if c.ai.ollama_enabled else 'off'}, claude "
+                   f"{'on' if c.ai.claude_enabled else 'off'}", "optional"],
+            ["paper account", f"fees {c.sim.fees_bps} / spread {c.sim.spread_bps} / slip {c.sim.slippage_bps} bps",
+             "hypothetical"],
+        ]
+        form = (f'<form method="post" action="/settings">'
+                f'<input type="hidden" name="token" value="{self.token}">'
+                f'<label class="k">Class filter <select name="class_filter">'
+                + "".join(f'<option value="{v}"{" selected" if prefs["class_filter"] == v else ""}>{v}</option>'
+                          for v in ("all", "stock", "crypto"))
+                + '</select></label> <label class="k">State filter <select name="state_filter">'
+                + "".join(f'<option value="{v}"{" selected" if prefs["state_filter"] == v else ""}>{v}</option>'
+                          for v in ("all", "STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION"))
+                + '</select></label> <button type="submit">Save view settings</button></form>')
+        body = ("<h1>Settings</h1><p class=\"k\">Configuration is validated on load from "
+                f"<code>{R.esc(str(c.source or 'built-in defaults'))}</code>; edit the TOML file and restart. "
+                "Startup persistence is opt-in only (mi service install --approve).</p>"
+                + R.table(["Setting", "Value", "Note"], [[R.esc(a), R.esc(b), R.esc(d)] for a, b, d in rows])
+                + "<h2>View settings (stored locally)</h2>" + form)
+        return R.page("Settings", body)
+
+    def health_json(self, conn) -> dict:
+        snap = health.snapshot(conn, self.data_dir, self.config)
+        snap["launchagent"] = __import__("market_intelligence.service.launchagent",
+                                         fromlist=["status"]).status()
+        return snap
+
+    # -- actions -------------------------------------------------------------
+    def action(self, conn, name: str, values: dict) -> tuple[int, str]:
+        if values.get("token") != self.token:
+            return HTTPStatus.FORBIDDEN, "invalid action token"
+        svc = Service(conn, self.config, self.clock, notifier=None, sleep=lambda s: None,
+                      reduce_check=lambda c: (False, ""))
+        if name == "pause":
+            svc.pause("dashboard")
+            return HTTPStatus.OK, "service paused"
+        if name == "resume":
+            svc.resume()
+            return HTTPStatus.OK, "service resumed"
+        if name == "analyze":
+            from ..forecasts.engine import AnalysisSettings, analyze
+            keys = [AssetKey.from_id(r[0]) for r in conn.execute(
+                "SELECT asset_id FROM assets WHERE status='active' LIMIT 50")]
+            rep = analyze(conn, keys, self.clock.now(), AnalysisSettings.from_config(self.config))
+            return HTTPStatus.OK, f"analysis run {rep.run_id}: {rep.created} forecasts"
+        if name == "sim-close":
+            pid = int(values.get("position_id", "0"))
+            res = ledger.close_position(conn, pid, self.clock.now(), approve=True)
+            return HTTPStatus.OK, f"closed position {pid} at {res['fill_price']:.4f}"
+        return HTTPStatus.NOT_FOUND, "unknown action"
+
+
+def make_handler(dash: Dashboard):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "MarketIntelligenceUI/1"
+
+        def log_message(self, fmt, *args):  # keep the console quiet; service logs are separate
+            return
+
+        def _send(self, code, body: str, ctype="text/html; charset=utf-8"):
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            conn = dash.conn()
+            try:
+                if url.path == "/":
+                    return self._send(200, dash.overview(conn))
+                if url.path == "/asset":
+                    aid = parse_qs(url.query).get("asset_id", [""])[0]
+                    return self._send(200, dash.asset(conn, aid))
+                if url.path == "/accuracy":
+                    return self._send(200, dash.accuracy(conn))
+                if url.path == "/portfolio":
+                    return self._send(200, dash.portfolio(conn))
+                if url.path == "/traders":
+                    return self._send(200, dash.traders(conn))
+                if url.path == "/settings":
+                    return self._send(200, dash.settings(conn))
+                if url.path == "/health":
+                    return self._send(200, json.dumps(dash.health_json(conn), indent=2), "application/json")
+                return self._send(404, R.page("Not found", "<h1>Not found</h1>"))
+            except Exception as exc:  # show the error, never fake data
+                return self._send(500, R.page("Error", f'<h1>Error</h1><p class="empty">{R.esc(type(exc).__name__)}: '
+                                                        f"{R.esc(exc)}</p>"))
+            finally:
+                conn.close()
+
+        def do_POST(self):
+            url = urlparse(self.path)
+            length = min(int(self.headers.get("Content-Length") or 0), 10_000)
+            values = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8", "replace")).items()}
+            conn = dash.conn()
+            try:
+                if url.path == "/settings":
+                    if values.get("token") != dash.token:
+                        return self._send(HTTPStatus.FORBIDDEN, "invalid action token", "text/plain")
+                    dash.save_prefs(conn, values)
+                    self.send_response(HTTPStatus.SEE_OTHER)
+                    self.send_header("Location", "/settings")
+                    self.end_headers()
+                    return
+                name = url.path.rsplit("/", 1)[-1]
+                code, msg = dash.action(conn, name, values)
+                return self._send(code, msg, "text/plain")
+            finally:
+                conn.close()
+
+    return Handler
+
+
+def make_server(data_dir, config: Config, host: str = "127.0.0.1", port: int = 0,
+                clock: Clock | None = None) -> tuple[ThreadingHTTPServer, Dashboard]:
+    dash = Dashboard(data_dir, config, clock)
+    httpd = ThreadingHTTPServer((host, port), make_handler(dash))
+    httpd.daemon_threads = True
+    return httpd, dash
+
+
+def serve(data_dir, config: Config, open_browser: bool = False) -> int:  # pragma: no cover
+    httpd, _ = make_server(data_dir, config, config.ui.host, config.ui.port)
+    url = f"http://{config.ui.host}:{httpd.server_address[1]}/"
+    print(f"Market Intelligence dashboard: {url}  (loopback only; research/simulation)", flush=True)
+    if open_browser:
+        import subprocess
+
+        subprocess.Popen(["open", url])
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("dashboard stopped (the background service is unaffected)")
+    finally:
+        httpd.server_close()
+    return 0

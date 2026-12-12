@@ -280,6 +280,9 @@ def build_parser() -> argparse.ArgumentParser:
     cli_eval.register(sub)
     cli_research.register(sub)
     cli_service.register(sub)
+    from . import cli_ui
+
+    cli_ui.register(sub)
     return p
 
 

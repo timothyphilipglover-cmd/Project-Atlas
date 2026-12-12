@@ -83,3 +83,19 @@ ollama_daily_calls = 50
 # Claude is disabled by default and gated by an explicit per-task budget.
 claude_enabled = false
 claude_task_budget_usd = 0.0
+
+[sim]
+# Hypothetical paper portfolio. No real money, no leverage, long-only.
+starting_balance = 100000.0
+fees_bps = 5.0
+spread_bps = 4.0
+slippage_bps = 3.0
+# Optional benchmark asset id (empty = benchmark shown as unavailable).
+benchmark_asset_id = ""
+max_position_pct = 20.0
+
+[ui]
+# Local, loopback-only dashboard. Closing it never stops the service.
+host = "127.0.0.1"
+port = 8765
+refresh_seconds = 60

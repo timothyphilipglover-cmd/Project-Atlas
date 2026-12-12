@@ -254,3 +254,40 @@ inspection command.
   Full suite: see `pytest` output in Milestone 8.
 - Deferred: Telegram (explicitly not implemented), real notification delivery test on the
   target Mac (requires a logged-in GUI session and user permission).
+
+---
+
+## Milestone 7 — Paper portfolio and UI (Prompt 07) ✅
+- **UI decision:** this Python build has no `_tkinter`, and a native SwiftUI app would need
+  Xcode and a second language. So the UI is a **loopback-only web dashboard built with stdlib
+  `http.server`**, opened in the default browser. It binds to 127.0.0.1 only (config
+  validation rejects other hosts). Every form carries a per-process action token; POSTs
+  without it get 403. The dashboard never starts or stops the service process, so closing
+  the browser doesn't stop monitoring.
+- Screens: Overview (watchlist, freshness, synthetic badge, latest states, portfolio, alerts,
+  service), Asset detail (metadata, provenance/calendar, price sparkline, 1–5 horizon
+  forecasts with evidence/counter-evidence/invalidation, as-of indicators), Accuracy
+  (resolved outcomes with CI/coverage/Brier/calibration error, SPARSE flags, walk-forward
+  runs), Paper portfolio, Traders (research only, no ranking), Settings (validated config
+  plus stored view filters), `/health` JSON. Empty and unavailable states are shown
+  explicitly and never filled with placeholder numbers.
+- `portfolio/ledger.py`: long-only, no leverage (≤ `max_position_pct` of equity), explicit
+  approval for every open/close. Fills use the **first stored bar strictly after the
+  decision time**; if there is none, it raises `FillUnavailable` rather than inventing a
+  price. Each fill pays half the spread plus slippage, and fees in bps on notional, with
+  each cost stored per trade. Marks use the latest real stored close and are labelled stale
+  when more than `data.stale_after_periods` sessions behind. The summary covers equity,
+  drawdown, exposure, realised/unrealised P&L and an optional buy-and-hold benchmark
+  (shown as "unavailable" when not configured).
+- Migration `0008_portfolio`; config `[sim]` and `[ui]`; CLI
+  `mi sim init|open|close|mark|summary|history`, `mi ui serve [--open]|export --out DIR`.
+- Launch: `bin/mi ui serve --open` → http://127.0.0.1:8765/ (Ctrl-C stops only the UI).
+- Tests (`tests/test_portfolio_ui.py`, 15): fill arithmetic, costs, replay chronology
+  (never fills on the decision bar), fill unavailable, realised P&L, approval/double-close,
+  leverage cap, summary/benchmark, equity upsert, stale vs fresh marks, empty-state
+  rendering, all screens over HTTP, settings persistence, bad token 403, pause/resume via
+  the UI only writes service state, static export.
+- Manual smoke test (fresh data dir, 11 fixture assets ingested, 9834 rows): `/`, `/asset`,
+  `/accuracy`, `/portfolio`, `/traders`, `/settings`, `/health` → 200; unknown → 404; bad
+  token → 403; `lsof` shows LISTEN on 127.0.0.1:8765 only.
+- Full suite: `......................................                                   [100%]` (all passed).

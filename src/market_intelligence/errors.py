@@ -44,3 +44,15 @@ class AssetNotFound(MarketIntelligenceError, LookupError):
 
 class AIUnavailable(MarketIntelligenceError):
     """Optional AI is disabled, unconfigured or unreachable."""
+
+
+class SimulationError(MarketIntelligenceError):
+    """Invalid paper-portfolio operation."""
+
+
+class FillUnavailable(SimulationError):
+    """No eligible bar exists; no price may be invented."""
+
+
+class InsufficientFunds(SimulationError):
+    pass
