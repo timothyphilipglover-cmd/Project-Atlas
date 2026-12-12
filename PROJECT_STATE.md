@@ -140,3 +140,30 @@ inspection command.
   second run 0 received (incremental); status shows synthetic·current/incomplete with
   gaps; with the real clock (2026-12-12) every asset is correctly `stale`.
 - Deferred: any real/secondary provider (pending verification, see docs/providers/).
+
+---
+
+## Milestone 3 — Local analytics and forecasts (Prompt 03) ✅
+- `analysis/indicators.py`: SMA/EMA, Wilder RSI (matches the published Wilder reference
+  sequence, 70.46), MACD, Bollinger, ATR/ADX (Wilder), rolling VWAP, ROC, realised vol,
+  trailing z/min/max. Pure functions; values are causal (no future inputs).
+- `analysis/features.py`: 16 features in 6 correlated **groups** with explicit minimum
+  lookbacks; unmet lookbacks are `None` and listed in `missing`; 5 are "critical".
+  `analysis/context.py`: overlapping regime descriptors (trend/volatility/liquidity with
+  as-of percentiles), one evidence signal per group, evidence vs counter-evidence.
+- `forecasts/conventions.py` (`conv-v1`): 1–5 completed sessions (stocks) / elapsed UTC
+  days (crypto); reference = last completed bar observable at `as_of`; endpoint = n-th
+  *calendar* session after reference (gaps can't shorten a horizon); direction vs a
+  neutral band; missing endpoint ≠ neutral; grace period for missing outcomes.
+- `forecasts/models.py`: persistence baseline + class-frequency baseline (abstains under
+  60 labels). `forecasts/decision.py`: STRONG_BUY/STRONG_SELL only with a **validated
+  gate**; otherwise NO_ACTION, or HOLD if a simulated position exists; incomplete,
+  stale, contradictory or abstaining → NO_ACTION. No thresholds invented anywhere.
+- `forecasts/engine.py`: as-of pipeline per asset × horizon, storing every state incl.
+  abstentions; empirical expected range (10–90%) only with 60+ labels; invalidation
+  conditions; bounded screening queue (`research_candidates`). Migration `0004`.
+  CLI: `mi analyze`, `mi forecast list|show|revise`, `mi runs`.
+- Tests: `.venv/bin/python -m pytest -q` → all pass (see run below).
+- Smoke (`--as-of 2025-06-30T23:00:00Z`): 11 assets → 55 forecasts, all NO_ACTION
+  (gate unvalidated), `probability_up` empty, ranges and evidence present, 6 screening
+  candidates; revision created as a linked new record and the original unchanged.

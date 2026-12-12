@@ -53,6 +53,10 @@ class AnalysisSection:
     horizon_min_days: int = 1
     horizon_max_days: int = 5
     neutral_return_band: float = 0.0
+    # Stage-1 screening thresholds (research configuration, not validated signals).
+    screen_abs_roc20: float = 0.10
+    screen_volume_z: float = 2.0
+    candidate_queue_max: int = 10
 
 
 @dataclass(frozen=True)
@@ -211,6 +215,10 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("data.stale_after_periods", "must be between 0 and 10")
     if not 1 <= cfg.data.fetch_attempts <= 5:
         raise ConfigError("data.fetch_attempts", "must be between 1 and 5 (bounded retries)")
+    if not 0 < a.screen_abs_roc20 < 1 or not 0 < a.screen_volume_z < 10:
+        raise ConfigError("analysis.screen_abs_roc20", "screen thresholds out of range")
+    if not 1 <= a.candidate_queue_max <= 50:
+        raise ConfigError("analysis.candidate_queue_max", "must be between 1 and 50 (bounded queue)")
     if cfg.logging.level.upper() not in LOG_LEVELS:
         raise ConfigError("logging.level", f"must be one of {', '.join(LOG_LEVELS)}")
     unknown = [p for p in cfg.providers.enabled if p not in KNOWN_PROVIDERS]

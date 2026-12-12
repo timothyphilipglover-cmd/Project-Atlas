@@ -7,7 +7,7 @@ Spec context: Legend is the intended primary data source only where the coverage
 
 | # | Product | What it is | Fit with spec |
 |---|---------|------------|---------------|
-| A | **Legend, legend.trade** (Many Labs Inc / "Many Legends, Inc." on App Store) | Social/copy-trading app for perpetuals on Hyperliquid: crypto, stock perps, commodities, FX, indices. Has trader leaderboards. | **Most plausible.** Matches "stocks + crypto" and "Legend traders". |
+| A | **Legend, legend.trade** (ToS operator Many Labs Inc, verified; "Many Legends, Inc." as the App Store developer is UNVERIFIED, from a search summary only) | Social/copy-trading app for perpetuals on Hyperliquid: crypto, stock perps, commodities, FX, indices. Has trader leaderboards. | **Most plausible.** Matches "stocks + crypto" and "Legend traders". |
 | B | Legend, legend.xyz | DeFi mobile app (earn/borrow/swap) with a REST API at docs.legend.xyz. An X post says the "product will go offline July 12"; the year and current status are UNVERIFIED. | Weak: no trader histories, no stocks. |
 | C | Legend Trading, legendtrading.com | Institutional OTC/RFQ desk and fiat on/off-ramp. Its API endpoints are private and the token comes on request. | Weak: no market-data or trader product. |
 | D | Legend AI, legendscanner.com | Swing-trading scanner for stocks and crypto. | Weak: a research tool, not a trader network. Not investigated further. |
@@ -26,6 +26,7 @@ Sources: https://www.legend.trade/ · https://docs.legend.trade/ · https://docs
   - Fields (account): equity, cash, available_to_trade_estimate, withdrawable, margin_used, and perpetuals/spot rows. Positions and fills are paginated (`limit` 1–100, cursor). Fills "can lag the venue".
   - **There are no documented market-data or candle endpoints and no other-user endpoints.** "Fills are isolated by user, wallet, and network." The WebSocket `wss://trading-api.legend.trade/v1/ws` streams only your own Capital account. https://docs.legend.trade/api-reference/trading/websocket
 - **Authentication:** `Authorization: Bearer lg_trade_<64 hex>`. A key is created in Settings → Trading and registered with an EIP-712 wallet signature. It works for the main account on mainnet only, with scopes `trading:read` (read-only possible) and `trading:write`. A user can hold at most 5 active keys, and keys cannot withdraw. https://docs.legend.trade/api-reference/trading/authentication
+- **Freshness:** fills are "indexed by Legend and can lag the venue". Venue metadata is cached for 60 s per process. Market-data freshness does not apply because there is no market-data endpoint.
 - **Rate limits (mainnet):** 120 req/min per key and user, 240 work units/min (an account read costs 10, positions 4, other reads 2), 4 in-flight requests, and about 15,000 req per 5 min per IP at ingress. Over the limit the API returns `429` with `Retry-After`. https://docs.legend.trade/api-reference/trading/rate-limits
 - **Ranks (trader leaderboards):** sortable by profit, average ROI, volume, last activity and copiers, over 24h/7d/30d/all-time. **No export or API is mentioned.** https://docs.legend.trade/ranks
 - **Terms (storage/redistribution):** the ToS forbids "automated tools, bots, or scripts to access the Platform without Company's express written consent". It also forbids "scraping or data-mining techniques except as expressly permitted". It forbids "copy, modify, distribute, create derivative works" of Services Materials and allows use "solely for personal or internal business purposes". The only automation exception covers trading through the Capital API. https://www.legend.trade/terms
@@ -55,7 +56,7 @@ Caveats: Hyperliquid's own terms for storage and redistribution were **not revie
 **No. Ship an inactive adapter contract plus manual CSV import.**
 - Market data: Legend documents no market-data API, and its "stocks" are perps. Keep a `LegendMarketDataAdapter` contract with `status=unavailable` and use permitted secondary providers.
 - Trader research: no third-party access to other traders' histories is documented, and the ToS bars bots and scraping. Keep trader inputs inactive. Allow **manual CSV import** of a trader history the user is entitled to (e.g. their own fills, or data shared with consent), and record provenance (source, export date, consent note).
-- Optional later step: the user's *own* read-only `trading:read` key against `GET /v1/fills` is documented and permitted. Do this only after the user opts in, with the key stored outside the repo.
+- **Blocked:** using the user's own Legend API key (`GET /v1/fills`). A `lg_trade_` key is a private credential for a copy-trading/execution platform, and keys are trading-enabled by default. Spec §02 and CLAUDE.md exclude private trading or execution credentials. This needs an explicit user decision to relax that constraint. If the user approves it: `trading:read` scope only, the adapter rejects keys with `trading:write`, and the key is stored in the Keychain. Until then the permitted routes are user exports through CSV import, or the Hyperliquid route (§4) after a terms review.
 
 ## 6. Candidate secondary daily OHLCV sources (candidates, NOT integrated)
 
