@@ -199,3 +199,31 @@ inspection command.
   Crypto h3 → 490 test samples, 0.504 vs 0.498. **These are synthetic-data results and
   are not evidence of predictive skill.** Tests prove later rows cannot change earlier
   features and that purged splits cannot leak overlapping labels.
+
+---
+
+## Milestone 5 — Optional intelligence integrations (Prompt 05) ✅
+- Evaluation notes: `docs/integrations/oss-evaluation.md` (OpenBB, GS Quant, TradingAgents —
+  all Apache-2.0, actively maintained, **all deferred**: each breaks the stdlib runtime or
+  needs institutional/paid credentials) and `docs/providers/legend.md` (Legend = most probably
+  legend.trade: trading API for your **own** account only, no market-data or other-trader
+  endpoints, ToS forbids bots/scraping → inactive adapter + manual import).
+- `research/base.py`: one `Evidence` schema for every module (module, as-of, horizon, status
+  `ok|insufficient|unavailable|inactive`, direction, evidence, counter-evidence, uncertainty,
+  provenance, `untrusted`); external text sanitised, capped, and flagged when it looks like an
+  instruction — flagged text is stored inert, never followed. Strict `validate_ai_output`.
+- `research/modules.py`: technical, quantitative, market_context, news_event (honestly
+  `unavailable`: no verified permitted source), trader_pattern (`inactive` until validated).
+  A failing module can't stop the others. Stored in `research_notes` (`mi research run|show`).
+- `research/traders.py`: manual CSV import of user-selected traders (permission + provenance
+  required), row validation, open/missing-price flags, duplicate detection, descriptive study
+  only (explicitly *not* a ranking), derived features stay `inactive` until an explicit
+  `mi traders validate --approve`. No copying, no auto-selection.
+- `optional/ai.py`: Ollama adapter off by default; bounded queue, daily call budget, hard
+  timeout, compact single-asset prompt only, schema-validated output stored as untrusted;
+  graceful `disabled|unavailable|skipped|rejected` states. Claude gate disabled in this build
+  (enabling it is a config error): requires explicit approval + positive task budget.
+- Migration `0006_research`; CLI `mi research`, `mi traders`, `mi ai status|draft`.
+- Tests cover: schema validation, injection flagging (inert), malformed/timeout/unreachable AI,
+  queue and budget bounds, trader validation and selection-bias warnings, offline operation.
+  Full suite: `..                                                                       [100%]`.

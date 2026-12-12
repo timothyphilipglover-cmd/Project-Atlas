@@ -40,3 +40,7 @@ class WatchlistLimitError(MarketIntelligenceError):
 
 class AssetNotFound(MarketIntelligenceError, LookupError):
     pass
+
+
+class AIUnavailable(MarketIntelligenceError):
+    """Optional AI is disabled, unconfigured or unreachable."""

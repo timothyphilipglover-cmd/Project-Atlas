@@ -50,3 +50,20 @@ enabled = ["fixture"]
 [alerts]
 # Validation gates are not met yet, so alerts stay off.
 enabled = false
+
+[research]
+# Independent evidence modules. news_event reports "unavailable" until a permitted
+# news source is verified; trader_pattern stays inactive until validated.
+modules = ["technical", "quantitative", "market_context", "news_event", "trader_pattern"]
+max_ai_candidates = 5
+
+[ai]
+# Optional local inference. Off by default; the app works without it.
+ollama_enabled = false
+ollama_model = "llama3.2:3b"
+ollama_timeout_s = 20.0
+ollama_max_queue = 5
+ollama_daily_calls = 50
+# Claude is disabled by default and gated by an explicit per-task budget.
+claude_enabled = false
+claude_task_budget_usd = 0.0

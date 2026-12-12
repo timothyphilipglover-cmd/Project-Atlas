@@ -76,6 +76,24 @@ class AlertsSection:
     enabled: bool = False
 
 
+@dataclass(frozen=True)
+class ResearchSection:
+    modules: tuple[str, ...] = ("technical", "quantitative", "market_context", "news_event",
+                                "trader_pattern")
+    max_ai_candidates: int = 5
+
+
+@dataclass(frozen=True)
+class AISection:
+    ollama_enabled: bool = False
+    ollama_model: str = "llama3.2:3b"
+    ollama_timeout_s: float = 20.0
+    ollama_max_queue: int = 5
+    ollama_daily_calls: int = 50
+    claude_enabled: bool = False
+    claude_task_budget_usd: float = 0.0
+
+
 SECTIONS: dict[str, type] = {
     "app": AppSection,
     "data": DataSection,
@@ -84,6 +102,8 @@ SECTIONS: dict[str, type] = {
     "logging": LoggingSection,
     "providers": ProvidersSection,
     "alerts": AlertsSection,
+    "research": ResearchSection,
+    "ai": AISection,
 }
 
 
@@ -96,6 +116,8 @@ class Config:
     logging: LoggingSection = LoggingSection()
     providers: ProvidersSection = ProvidersSection()
     alerts: AlertsSection = AlertsSection()
+    research: ResearchSection = ResearchSection()
+    ai: AISection = AISection()
     source: Path | None = None
 
     @classmethod
@@ -227,6 +249,24 @@ def _validate(cfg: Config) -> None:
             "providers.enabled",
             f"unknown or unverified provider(s) {unknown}; available: {list(KNOWN_PROVIDERS)}",
         )
+    from .research.base import MODULES
+
+    unknown_modules = [m for m in cfg.research.modules if m not in MODULES]
+    if unknown_modules:
+        raise ConfigError("research.modules", f"unknown module(s) {unknown_modules}")
+    if not 0 <= cfg.research.max_ai_candidates <= 20:
+        raise ConfigError("research.max_ai_candidates", "must be between 0 and 20")
+    a = cfg.ai
+    if not 5 <= a.ollama_timeout_s <= 120:
+        raise ConfigError("ai.ollama_timeout_s", "must be between 5 and 120 seconds")
+    if not 1 <= a.ollama_max_queue <= 20:
+        raise ConfigError("ai.ollama_max_queue", "must be between 1 and 20")
+    if not 0 <= a.ollama_daily_calls <= 500:
+        raise ConfigError("ai.ollama_daily_calls", "must be between 0 and 500")
+    if a.claude_enabled and a.claude_task_budget_usd <= 0:
+        raise ConfigError("ai.claude_task_budget_usd", "enabling Claude requires a positive task budget")
+    if a.claude_enabled:
+        raise ConfigError("ai.claude_enabled", "Claude is disabled in this build: no credentials are configured")
     if cfg.alerts.enabled:
         raise ConfigError(
             "alerts.enabled", "alerts stay disabled until research gates are validated"
