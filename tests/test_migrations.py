@@ -6,18 +6,20 @@ from market_intelligence.db import MIGRATIONS_DIR, connect, migrate_database
 from market_intelligence.db.migrate import MigrationRunner
 from market_intelligence.errors import MigrationError
 
+ALL = sorted(f.name[:4] for f in MIGRATIONS_DIR.glob("*.sql"))
+
 
 def test_fresh_db_applies_all_in_order(db_path):
     conn = connect(db_path)
     applied = MigrationRunner(conn, MIGRATIONS_DIR).migrate()
-    assert applied == ["0001", "0002"]
+    assert applied == ALL and ALL[:3] == ["0001", "0002", "0003"]
     rows = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
-    assert [r["version"] for r in rows] == ["0001", "0002"]
+    assert [r["version"] for r in rows] == ALL
 
 
 def test_second_run_applies_nothing(db_path):
     conn = connect(db_path)
-    assert migrate_database(conn) == ["0001", "0002"]
+    assert migrate_database(conn) == ALL
     assert migrate_database(conn) == []
     conn.close()
     assert migrate_database(connect(db_path)) == []
@@ -31,9 +33,9 @@ def test_status_lists_applied_and_pending(db_path, tmp_path):
     conn = connect(db_path)
     runner = MigrationRunner(conn, mig)
     runner.migrate()
-    (mig / "0003_extra.sql").write_text("CREATE TABLE extra (id INTEGER PRIMARY KEY);")
+    (mig / "9999_extra.sql").write_text("CREATE TABLE extra (id INTEGER PRIMARY KEY);")
     status = {s.version: s.state for s in runner.status()}
-    assert status == {"0001": "applied", "0002": "applied", "0003": "pending"}
+    assert status == {**{v: "applied" for v in ALL}, "9999": "pending"}
 
 
 def test_migration_checksum_mismatch(db_path, tmp_path):

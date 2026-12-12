@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from . import RESEARCH_DISCLAIMER, __version__
+from .clock import Clock, FixedClock, parse_utc
 from .config import Config
 from .db import connect
 from .db.migrate import MigrationRunner
@@ -42,6 +43,7 @@ EXIT = {
     "migration": 8,
     "not_found": 9,
     "storage": 10,
+    "provider": 11,
 }
 
 _ERROR_CODES = [
@@ -63,6 +65,7 @@ class Context:
         self.config = Config.discover(args.config)
         self.data_dir = resolve_data_dir(self.config.data.dir or None, override=args.data_dir)
         self.db_file = db_path(self.data_dir)
+        self.clock: Clock = FixedClock(parse_utc(args.as_of)) if args.as_of else Clock()
         configure_logging(
             self.config.logging.level, self.config.logging.json, self.config.logging.redact,
             self.data_dir,
@@ -78,6 +81,9 @@ class Context:
             if applied:
                 log.info("applied migrations %s", applied)
         return self._conn
+
+    def emit(self, payload, text: str) -> None:
+        _emit(self, payload, text)
 
     def repo(self) -> AssetRepository:
         return AssetRepository(self.conn, max_assets=self.config.watchlist.max_assets)
@@ -228,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", help="path to config TOML (default: $MI_CONFIG, ./config/config.toml)")
     p.add_argument("--data-dir", help="data directory (default: $MI_DATA_DIR or Application Support)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--as-of", help="replay clock, UTC ISO time (e.g. 2025-06-30T23:00:00Z)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -266,6 +273,9 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--file", help=f"CSV file (default: {SAMPLE_ASSETS.name})")
     load.add_argument("--approve", action="store_true")
     load.set_defaults(fn=cmd_fixtures_load)
+    from . import cli_data
+
+    cli_data.register(sub)
     return p
 
 

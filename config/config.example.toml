@@ -14,6 +14,12 @@ research_only = true
 # Empty means ~/Library/Application Support/MarketIntelligence.
 # MI_DATA_DIR overrides this at runtime.
 dir = ""
+# First session requested on an initial (non-incremental) fetch.
+history_start = "2024-01-02"
+# An asset is "stale" when its latest bar is more than this many sessions behind.
+stale_after_periods = 1
+# Bounded retries per provider request (exponential backoff).
+fetch_attempts = 3
 
 [watchlist]
 # Combined stocks + crypto. The hard cap is 50 and cannot be raised.
@@ -32,7 +38,8 @@ json = false
 redact = true
 
 [providers]
-# Fixture adapter only until provider access is verified.
+# Order = preference. "fixture" is synthetic demo data. "legend" is registered
+# but inactive until its access and terms are verified (docs/providers/legend.md).
 enabled = ["fixture"]
 
 [alerts]

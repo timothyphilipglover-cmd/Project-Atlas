@@ -113,3 +113,30 @@ adapter + manual import), interchangeable adapters (historical, latest, metadata
 deterministic fixture/replay adapter with synthetic OHLCV, UTC/observation/ingestion
 timestamps, calendars, freshness states, validation, atomic persistence, and a data
 inspection command.
+
+---
+
+## Milestone 2 — Data providers and ingestion (Prompt 02) ✅
+- `providers/`: contract (`base.py`), deterministic **synthetic** fixture/replay adapter
+  (seeded per asset, regime-switching random walk, ~0.4% planted gaps, optional fault
+  injection), **inactive Legend adapter** (refuses all calls; status `unverified`),
+  manual CSV import (requires `--permitted` + `--source`, provenance stored),
+  rate limiter + bounded exponential-backoff retries (transient errors only).
+- `calendars.py`: XNAS/XNYS with NYSE holiday table 2024–2027 (early closes not modelled);
+  XETR/XTKS weekday approximation marked unverified; crypto 24/7 UTC days.
+- `data/validation.py`: required fields, finite numbers, positive prices, volume ≥ 0,
+  OHLC consistency, currency = asset quote, session must exist in calendar, no
+  incomplete/future bars, batch duplicates collapse, conflicting duplicates rejected,
+  outliers flagged (kept, never smoothed). `data/ingest.py`: incremental via checkpoints,
+  one transaction per asset, rejections logged, stored observations immutable (conflicts
+  rejected, original preserved), provider status/request counts. `data/store.py`:
+  single-provider series, as-of guard (`observed_at <= t`), freshness
+  `current|stale|incomplete|unavailable` kept separate from `data_status`
+  `live|delayed|historical|synthetic`.
+- Migration `0003_market_data`. CLI: `mi providers`, `mi data ingest|status|show|import-csv`,
+  global `--as-of` replay clock.
+- Tests: `.venv/bin/python -m pytest` → `140 passed in 0.42s`.
+- Smoke (`--as-of 2025-06-30T23:00:00Z`): 11 fixture assets → 4986 rows inserted, 0 rejected;
+  second run 0 received (incremental); status shows synthetic·current/incomplete with
+  gaps; with the real clock (2026-12-12) every asset is correctly `stale`.
+- Deferred: any real/secondary provider (pending verification, see docs/providers/).

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+from datetime import date
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,10 +18,14 @@ from typing import Any
 from .errors import ConfigError
 
 HARD_MAX_ASSETS = 50
-KNOWN_PROVIDERS = ("fixture",)  # real providers are added once access is verified
+KNOWN_PROVIDERS = ("fixture", "legend")  # legend is registered but inactive (unverified)
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+# Matches whole key names or their final component (api_key, auth_token, password,
+# client_secret) but not unrelated names such as max_tokens or token_budget.
 SECRET_KEY = re.compile(
-    r"(api[_-]?key|secret|token|password|passphrase|private[_-]?key|credential)", re.I
+    r"(^|[_-])(api[_-]?key|apikey|secret|token|password|passwd|passphrase|private[_-]?key"
+    r"|credentials?|bearer)$",
+    re.I,
 )
 
 
@@ -33,6 +38,9 @@ class AppSection:
 @dataclass(frozen=True)
 class DataSection:
     dir: str = ""
+    history_start: str = "2024-01-02"
+    stale_after_periods: int = 1
+    fetch_attempts: int = 3
 
 
 @dataclass(frozen=True)
@@ -195,6 +203,14 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("analysis.horizon_min_days", "must be between 1 and horizon_max_days")
     if not 0.0 <= a.neutral_return_band < 0.1:
         raise ConfigError("analysis.neutral_return_band", "must be >= 0 and < 0.1")
+    try:
+        date.fromisoformat(cfg.data.history_start)
+    except ValueError:
+        raise ConfigError("data.history_start", "must be YYYY-MM-DD") from None
+    if not 0 <= cfg.data.stale_after_periods <= 10:
+        raise ConfigError("data.stale_after_periods", "must be between 0 and 10")
+    if not 1 <= cfg.data.fetch_attempts <= 5:
+        raise ConfigError("data.fetch_attempts", "must be between 1 and 5 (bounded retries)")
     if cfg.logging.level.upper() not in LOG_LEVELS:
         raise ConfigError("logging.level", f"must be one of {', '.join(LOG_LEVELS)}")
     unknown = [p for p in cfg.providers.enabled if p not in KNOWN_PROVIDERS]

@@ -50,7 +50,9 @@ def test_valid_file_round_trips_values(tmp_path):
         ("[analysis]\nhorizon_min_days = 4\nhorizon_max_days = 2\n", "analysis.horizon_min_days"),
         ("[analysis]\nneutral_return_band = -0.1\n", "analysis.neutral_return_band"),
         ('[logging]\nlevel = "LOUD"\n', "logging.level"),
-        ('[providers]\nenabled = ["legend"]\n', "providers.enabled"),
+        ('[providers]\nenabled = ["bogus"]\n', "providers.enabled"),
+        ('[data]\nfetch_attempts = 50\n', "data.fetch_attempts"),
+        ('[data]\nhistory_start = "yesterday"\n', "data.history_start"),
         ("[alerts]\nenabled = true\n", "alerts.enabled"),
         ("[watchlist]\nmax_asets = 10\n", "watchlist.max_asets"),
         ("[execution]\nbroker = 1\n", "execution"),
@@ -63,7 +65,8 @@ def test_invalid_values_rejected_with_field_name(tmp_path, text, field):
     assert field in str(exc.value)
 
 
-@pytest.mark.parametrize("key", ["api_key", "secret", "auth_token", "password", "private_key"])
+@pytest.mark.parametrize("key", ["api_key", "secret", "auth_token", "password", "private_key",
+                                 "client_secret", "apikey", "credentials"])
 def test_config_rejects_secret_keys(tmp_path, key):
     with pytest.raises(ConfigError) as exc:
         Config.load(write(tmp_path, f'[providers]\n{key} = "abc"\n'))
@@ -78,3 +81,10 @@ def test_malformed_toml_is_config_error(tmp_path):
 def test_missing_file_is_config_error(tmp_path):
     with pytest.raises(ConfigError):
         Config.load(tmp_path / "nope.toml")
+
+
+def test_secret_filter_allows_budget_style_keys():
+    from market_intelligence.config import SECRET_KEY
+
+    for ok in ("max_tokens", "token_budget", "secretariat_name"):
+        assert not SECRET_KEY.search(ok), ok
