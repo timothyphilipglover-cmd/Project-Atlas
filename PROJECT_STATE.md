@@ -290,4 +290,4 @@ inspection command.
 - Manual smoke test (fresh data dir, 11 fixture assets ingested, 9834 rows): `/`, `/asset`,
   `/accuracy`, `/portfolio`, `/traders`, `/settings`, `/health` → 200; unknown → 404; bad
   token → 403; `lsof` shows LISTEN on 127.0.0.1:8765 only.
-- Full suite: `......................................                                   [100%]` (all passed).
+- Full suite: `254 passed in 5.80s` (`pytest -o addopts="" -q`).
