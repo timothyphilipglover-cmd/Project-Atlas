@@ -1,5 +1,5 @@
 # Local data, databases, logs and backups never belong in git.
-data/
+/data/
 *.db
 *.db-wal
 *.db-shm
