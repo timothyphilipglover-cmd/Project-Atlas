@@ -399,7 +399,7 @@ Claude (hard-disabled), Legend (inactive), trader-derived features (inactive).
 
 ## Evaluation integrity — audit roadmap item 1 (2026-12-12) ✅
 Audit report: `docs/audit/Market_Intelligence_Implementation_Audit_2026-12-12.docx` (untracked).
-Fixed defects A1, A3 (scope below) and A4:
+Fixed defects A1, A3 (scope below) and A4. Crypto h3 also checked: 3 folds, gap 1 day.
 - **Splits purge by time, not rows** (`evaluation/splits.py`). Each sample carries `as_of`
   (reference session close, UTC) and `label_at` (endpoint session close, UTC). Segments
   are cut on distinct `as_of` instants, so a timestamp is never split across segments.
@@ -427,10 +427,11 @@ Fixed defects A1, A3 (scope below) and A4:
   h5: 0.4917 on 421, +0.0048, and promotion is blocked ("improvement below declared
   minimum"). Every label-to-next-segment gap is positive (4.5 h to 14 h). **Synthetic
   data; not evidence of skill.**
-- Tests: `282 passed in 11.04s` (was 273). New regressions cover time purging on pooled
+- Tests: `283 passed in 12.37s` (was 273). New regressions cover time purging on pooled
   mixed-venue assets (independent recomputation from exchange calendars), embargo,
   timestamp integrity, the leaky-fold guard, test-segment calibration, the best-baseline
-  comparison, criterion enforcement, the unknown-run check, and the true run id via the CLI.
+  comparison, criterion enforcement, the unknown-run check, the true run id via the CLI,
+  and distinct run ids when folds, embargo or band change (they collided before).
 
 ### Still open from the audit (not addressed here)
 - A2: the gate is hardcoded (0.55 / 2) in `registry.promote` and `active_models`, and

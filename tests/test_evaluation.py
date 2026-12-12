@@ -360,6 +360,14 @@ def test_evaluation_reports_too_few_dates_clearly(seeded):
     assert res.status == "failed" and "too few" in res.note
 
 
+def test_reruns_with_different_fold_settings_get_distinct_run_ids(seeded):
+    a = run_evaluation(seeded, "stock", 1, NOW, folds=2)
+    b = run_evaluation(seeded, "stock", 1, NOW, folds=3)
+    c = run_evaluation(seeded, "stock", 1, NOW, folds=3, embargo=2)
+    assert {a.status, b.status, c.status} == {"ok"}
+    assert len({a.run_id, b.run_id, c.run_id}) == 3 and len({a.registered, b.registered, c.registered}) == 3
+
+
 def passing(metrics, **over):
     """Fabricated metrics that satisfy every declared criterion (mechanics tests only)."""
     good = dict(improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400,

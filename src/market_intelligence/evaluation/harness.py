@@ -125,7 +125,9 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
         "SELECT asset_id FROM assets WHERE status='active' AND asset_class=? ORDER BY asset_id LIMIT ?",
         (asset_class, max_assets))]
     samples = build_samples(conn, keys, horizon, band, provider_order)
-    run_id = "ev_" + hashlib.sha256(f"{asset_class}|{horizon}|{utc_iso(now)}|{len(samples)}".encode()).hexdigest()[:16]
+    # Every setting that changes the results is part of the run's identity.
+    run_id = "ev_" + hashlib.sha256(f"{asset_class}|{horizon}|{utc_iso(now)}|{len(samples)}|{band}|{folds}|{embargo}"
+                                    .encode()).hexdigest()[:16]
     criteria = dict(PROMOTION_CRITERIA)
     plan, plan_error = [], None
     try:
