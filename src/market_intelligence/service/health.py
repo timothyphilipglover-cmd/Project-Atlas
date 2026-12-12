@@ -124,15 +124,27 @@ def snapshot(conn: sqlite3.Connection, data_dir: Path, config) -> dict:
     return {
         "generated_at": utc_iso(__import__("datetime").datetime.now(__import__("datetime").timezone.utc)),
         "last_tick": state.get("last_tick"),
-        "last_ingest": state.get("last_ingest"),
-        "last_analysis": state.get("last_analysis"),
+        # Runs started from the CLI or dashboard count too, not only the service's own ticks.
+        "last_ingest": max(filter(None, (state.get("last_ingest"), conn.execute(
+            "SELECT max(finished_at) FROM ingest_runs WHERE status IN ('ok','partial')").fetchone()[0])),
+            default=None),
+        "last_analysis": max(filter(None, (state.get("last_analysis"), conn.execute(
+            "SELECT max(created_at) FROM analysis_runs WHERE kind <> 'backtest'").fetchone()[0])), default=None),
         "last_outcomes": state.get("last_outcomes"),
         "last_alerts": state.get("last_alerts"),
+        "last_discovery": max(filter(None, (state.get("last_discovery"), conn.execute(
+            "SELECT max(created_at) FROM atlas_selection_runs").fetchone()[0])), default=None),
         "paused": state.get("paused") == "1",
         "failures": {k[len("failures_"):]: int(v) for k, v in state.items() if k.startswith("failures_")},
         "providers": providers, "queues": queues, "counts": counts,
         "resources": {"rss_mb": memory_rss_mb(), "load_avg": [round(x, 2) for x in load if x is not None],
                       "battery": battery_state()},
-        "alerts_enabled": config.alerts.enabled,
+        "alerts_enabled": _alerts_on(conn, config),
         "data_dir": str(data_dir),
     }
+
+
+def _alerts_on(conn, config) -> bool:
+    from ..alerts.engine import AlertConfig, alerts_enabled
+
+    return alerts_enabled(conn, AlertConfig(config.alerts.enabled))

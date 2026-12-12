@@ -32,23 +32,24 @@ def dash(tmp_path):
     return d, conn
 
 
-def test_overview_shows_all_five_horizons_with_reasons(dash):
+def test_markets_shows_all_five_horizons_with_reasons(dash):
     d, conn = dash
-    html = d.overview(conn)
+    html = d.markets(conn)
     assert html.count('class="strip"') == 2                      # one strip per asset
     assert html.count('role="img" aria-label="h') == 10            # h1..h5 each (legend cells are hidden)
     assert "calendar cannot establish the endpoint" in html       # XTKS abstention explained
     assert 'aria-label="h1: ' in html
 
 
-def test_overview_never_shows_escaped_markup_or_raw_floats(dash):
+def test_pages_never_show_escaped_markup_or_raw_floats(dash):
     d, conn = dash
-    html = d.overview(conn)
-    assert "&lt;span" not in html                                 # paper-account card bug
-    assert "no paper account" in html
     import re
 
-    assert not re.search(r">\d+\.\d{5,}<", html)                  # prices are formatted
+    for html in (d.overview(conn), d.markets(conn), d.intelligence(conn), d.performance(conn),
+                 d.settings(conn), d.notifications(conn)):
+        assert "&lt;span" not in html and "&lt;a " not in html      # no double-escaped markup
+        assert not re.search(r">\d+\.\d{5,}<", html)              # prices are formatted
+    assert "no paper account" in d.overview(conn)
 
 
 def test_header_marks_current_page_and_replay_clock(dash):
@@ -64,7 +65,9 @@ def test_asset_page_explains_forecasts_in_words(dash):
     html = d.asset(conn, AAPL.asset_id)
     assert "&quot;detail&quot;" not in html and '{"' not in html  # no raw JSON
     assert "Ends if" in html                                       # invalidation as sentences
-    assert "2024-01-02" in html and "2025-06-30" in html           # chart date labels
+    assert "2025-06-30" in html and "2024-01-02" not in html       # default window is one year
+    full = d.asset(conn, AAPL.asset_id, "all")
+    assert "2024-01-02" in full and "2025-06-30" in full           # chart date labels, full range
     toyota = d.asset(conn, TOYOTA.asset_id)
     assert "calendar cannot establish the endpoint" in toyota
     assert "unverified" in toyota
@@ -86,7 +89,7 @@ def test_chart_marks_missing_sessions():
 
 def test_board_does_not_overstate_freshness_on_unverified_calendars(dash):
     d, conn = dash
-    html = d.overview(conn)
+    html = d.markets(conn)
     toyota_row = html[html.index(">7203<"):html.index("</tr>", html.index(">7203<"))]
     aapl_row = html[html.index(">AAPL<"):html.index("</tr>", html.index(">AAPL<"))]
     assert "gaps not checked (calendar unverified)" in toyota_row

@@ -144,3 +144,12 @@ def test_quotes_are_stored_with_their_own_freshness(repo, conn, hl):
 def test_user_fills_validates_address(hl):
     with pytest.raises(ProviderError):
         hl.user_fills("not-an-address", CAPTURED, CAPTURED)
+
+
+def test_tradexyz_horizons_count_sessions_not_24h_periods():
+    from market_intelligence.forecasts.conventions import horizon_unit
+
+    assert horizon_unit("crypto", "HLXYZ") == "session"       # weekday sessions, like the underlying stock
+    assert horizon_unit("crypto", "HYPERLIQUID") == "24h"
+    assert horizon_unit("stock", "XNAS") == "session"
+    assert horizon_unit("crypto") == "24h"

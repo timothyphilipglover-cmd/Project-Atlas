@@ -169,6 +169,41 @@ def _body(p: dict) -> str:
             f"As of {p.get('as_of')} · data {fresh}\n{DISCLAIMER}")
 
 
+def notification_feed(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    """The in-app notification centre: every recorded alert, test and invalidation."""
+    seen = _seen_id(conn)
+    out = []
+    for r in conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,)):
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d.pop("payload_json") or "{}")
+        except ValueError:
+            d["payload"] = {}
+        d["display_state"] = display_state(d["state"])
+        d["unread"] = d["id"] > seen
+        out.append(d)
+    return out
+
+
+def _seen_id(conn) -> int:
+    row = conn.execute("SELECT value FROM app_settings WHERE key='notifications_seen_id'").fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except ValueError:
+        return 0
+
+
+def unread_count(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT count(*) FROM alerts WHERE id > ? AND is_test = 0", (_seen_id(conn),)).fetchone()[0]
+
+
+def mark_all_read(conn: sqlite3.Connection, now: datetime) -> None:
+    top = conn.execute("SELECT coalesce(max(id), 0) FROM alerts").fetchone()[0]
+    conn.execute("INSERT INTO app_settings (key, value, updated_at) VALUES ('notifications_seen_id', ?, ?)"
+                 " ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                 (str(top), utc_iso(now)))
+
+
 def alert_counts(conn: sqlite3.Connection) -> dict:
     total, delivered = conn.execute("SELECT count(*), coalesce(sum(delivered), 0) FROM alerts").fetchone()
     return {"total": total, "delivered": delivered}

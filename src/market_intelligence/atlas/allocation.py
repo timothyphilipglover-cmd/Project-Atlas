@@ -328,3 +328,8 @@ def owner_entries(conn: sqlite3.Connection) -> list[str]:
     stored = [r["entry"] for r in conn.execute(
         "SELECT entry FROM personal_allocation WHERE status <> 'removed' ORDER BY position")]
     return stored or list(OWNER_LIST)
+
+
+def rows_for_asset(conn: sqlite3.Connection, asset_id: str) -> list[dict]:
+    """The owner-list entries that point at this instrument (e.g. SOL and SOLANA)."""
+    return [r for r in rows(conn) if r["asset_id"] == asset_id and r["status"] in ("resolved", "alias")]

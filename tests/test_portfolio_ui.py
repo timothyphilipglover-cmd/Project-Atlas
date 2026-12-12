@@ -196,9 +196,12 @@ def test_pages_render_seeded_data(seeded, tmp_path):
     url = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
         code, html = get(url + "/")
+        assert code == 200 and "Overview" in html and "System health" in html
+        code, html = get(url + "/markets")
         assert code == 200 and "SYNTHETIC" in html and AAPL.asset_id in html
+        assert "PERSONAL WATCHLIST — 40" in html and "ATLAS DISCOVERED — 10" in html
         code, asset = get(url + f"/asset?asset_id={AAPL.asset_id}")
-        assert code == 200 and "Forecasts (1–5 horizons)" in asset and "NO_ACTION" in asset
+        assert code == 200 and "Research (horizons 1–5)" in asset and "NO ACTION" in asset
         code, acc = get(url + "/accuracy")
         assert code == 200 and "walk-forward" in acc
         code, port = get(url + "/portfolio")
@@ -249,10 +252,11 @@ def test_export_writes_static_pages(seeded, tmp_path, capsys):
     seeded.execute(f"VACUUM INTO '{db_path(data_dir)}'")
     out = tmp_path / "site"
     assert main(["--data-dir", str(data_dir), "ui", "export", "--out", str(out)]) == 0
-    for name in ("index", "accuracy", "portfolio", "traders", "settings"):
+    for name in ("index", "markets", "intelligence", "performance", "notifications", "accuracy", "portfolio",
+                 "traders", "settings"):
         html = (out / f"{name}.html").read_text()
         assert "Research / simulation only" in html
-    assert "exported 5" in capsys.readouterr().out
+    assert "exported 9" in capsys.readouterr().out
 
 
 # --- Host / Origin validation (audit A9) ----------------------------------------

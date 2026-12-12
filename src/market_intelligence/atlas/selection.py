@@ -6,11 +6,15 @@ every selection, retention, replacement and rejection.
 
 1. Universe: live (not delisted) Hyperliquid markets whose identity is usable for research
    (main-dex crypto perpetuals, and HIP-3 markets with a verified identity), excluding the
-   owner's personal instruments and any other listing of the same ticker.
+   owner's personal instruments and any other listing of the same ticker. Markets suggested
+   for an owner entry that still needs a decision are reserved (ineligible) until decided.
 2. Liquidity gate (from live metadata): 24h notional volume and open interest above
    configured minimums. The most liquid `max_candidates` go on to stage 3.
-3. Data gate (from completed daily bars): at least `min_history` bars, no gap longer than
-   one day in the last 120, under 5% zero-volume days, no flagged outlier on the last bar.
+3. Data gate (from completed daily bars): at least `min_history` bars, no missing session
+   in the last 120 bars on the instrument's own calendar (UTC days for crypto; weekday
+   sessions without NYSE holidays for trade.xyz markets), under 5% zero-volume days.
+   Volatility is annualised with that calendar (365 or 252 periods); data quality is the
+   share of expected sessions present in the fetched window.
 4. Score = weighted sum of percentile ranks within the eligible set (weights below). No
    single component can decide on its own: momentum and relative strength together weigh
    30%, so a popular or recently rising asset is not selected for that reason alone.
@@ -36,13 +40,14 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 
 from ..analysis.indicators import adx, realised_vol, roc
+from ..calendars import calendar_for
 from ..clock import parse_utc, utc_iso
 from ..db.connection import write_transaction
 from ..registry import AssetKey, AssetRepository, AssetSpec
 from ..registry.repository import ATLAS_ACTOR
 from .identities import identity_for
 
-RULES_VERSION = "sel-1"
+RULES_VERSION = "sel-2"  # sel-2: gaps, volatility and coverage on each instrument's own calendar
 GROUP_SIZE = 10
 WEIGHTS = {
     "liquidity": 0.15, "data_quality": 0.10, "relative_strength": 0.15, "momentum": 0.15,
@@ -90,19 +95,33 @@ def _pct_ranks(values: dict[str, float | None]) -> dict[str, float]:
     return out
 
 
-def _bar_metrics(rows: list[dict]) -> dict:
+def _bar_metrics(rows: list[dict], cal=None, window: tuple[date, date] | None = None) -> dict:
+    """Bar statistics on the instrument's own calendar: gaps are missing *sessions* (a holiday
+    weekend on a trade.xyz stock perp is not a gap), volatility is annualised with that calendar's
+    sessions per year, and coverage is bars / expected sessions in the fetched window."""
     closes = [float(r["close"]) for r in rows]
     highs = [float(r["high"]) for r in rows]
     lows = [float(r["low"]) for r in rows]
     vols = [float(r["volume"]) for r in rows]
     days = [date.fromisoformat(r["session_date"]) for r in rows]
     last120 = days[-120:]
-    max_gap = max(((b - a).days for a, b in zip(last120, last120[1:])), default=1)
+    if cal is None or cal.continuous:
+        missing = [(b - a).days - 1 for a, b in zip(last120, last120[1:])]
+        periods = 365
+    else:
+        missing = [cal.sessions_between(a, b, include_unknown=True) - 1 for a, b in zip(last120, last120[1:])]
+        periods = 252
+    max_missing = max(missing, default=0)
+    expected = None
+    if window is not None:
+        expected = (len(cal.sessions(window[0], window[1], include_unknown=True)) if cal is not None
+                    else (window[1] - window[0]).days + 1)
+    coverage = min(1.0, len(rows) / expected) if expected else min(len(rows), 365) / 365
     zero_share = sum(1 for v in vols[-120:] if v == 0) / max(1, len(vols[-120:]))
     r60, r20 = roc(closes, 60)[-1], roc(closes, 20)[-1]
     a = adx(highs, lows, closes, 14)[-1]
-    rv = realised_vol(closes, 20, 365)[-1]
-    rv_hist = [x for x in realised_vol(closes, 20, 365)[-250:] if x is not None]
+    rv = realised_vol(closes, 20, periods)[-1]
+    rv_hist = [x for x in realised_vol(closes, 20, periods)[-250:] if x is not None]
     # How unusual the latest 20-day return is against this asset's own trailing year.
     r20s = [x for x in roc(closes, 20)[-250:-20] if x is not None]
     z = None
@@ -111,7 +130,8 @@ def _bar_metrics(rows: list[dict]) -> dict:
         sd = math.sqrt(sum((x - mu) ** 2 for x in r20s) / (len(r20s) - 1))
         z = (r20 - mu) / sd if sd > 0 else None
     dollar = [c * v for c, v in zip(closes[-30:], vols[-30:])]
-    return {"bars": len(rows), "max_gap_days": max_gap, "zero_volume_share": round(zero_share, 4),
+    return {"bars": len(rows), "max_missing_sessions": max_missing, "coverage": round(coverage, 4),
+            "zero_volume_share": round(zero_share, 4),
             "ret60": r60, "ret20": r20, "adx14": a, "rv20": rv,
             "rv_pctile": (sum(1 for x in rv_hist if x < rv) / len(rv_hist)) if rv_hist and rv else None,
             "z20": z, "avg_dollar_volume_30": sum(dollar) / len(dollar) if dollar else None,
@@ -149,6 +169,16 @@ def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: Sel
     personal_symbols = {AssetKey.from_id(a).symbol for a in personal}
     incumbents = {r[0]: r[1] for r in conn.execute(
         "SELECT asset_id, approved_at FROM assets WHERE status='active' AND watch_group='atlas'")}
+    # Markets suggested for an owner entry that still needs a decision are reserved, so a
+    # discovery run never pre-empts the owner's choice (e.g. xyz:SPCX for SPACEX).
+    from .allocation import DECISION_STATUSES, rows as allocation_rows
+
+    reserved = {}
+    for r in allocation_rows(conn):
+        if r["status"] in DECISION_STATUSES:
+            for cand in r["candidates"]:
+                if cand.get("coin"):
+                    reserved.setdefault(cand["coin"], r["entry"])
 
     cands: dict[str, Candidate] = {}
     for m in catalogue:
@@ -160,7 +190,10 @@ def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: Sel
                            "mark_px": m.mark_px, "identity_status": ident.status})
         if m.asset_id in personal or m.symbol in personal_symbols:
             continue  # already covered by the owner's group (same instrument or same ticker)
-        if ident.instrument_type not in RESEARCH_TYPES or (m.dex and ident.status != "verified"):
+        if m.coin in reserved:
+            c.eligible, c.reason = False, (f"reserved: suggested for the owner's undecided entry "
+                                           f"{reserved[m.coin]}")
+        elif ident.instrument_type not in RESEARCH_TYPES or (m.dex and ident.status != "verified"):
             c.eligible, c.reason = False, f"identity not verified for research ({ident.underlying})"
         else:
             oi_notional = (m.open_interest or 0) * (m.mark_px or 0)
@@ -214,10 +247,12 @@ def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: Sel
         if len(rows) < params.min_history:
             c.eligible, c.reason = False, f"only {len(rows)} daily bars (< {params.min_history})"
             continue
-        m = _bar_metrics(rows)
+        key = AssetKey.from_id(aid)
+        m = _bar_metrics(rows, calendar_for(key.asset_class, key.venue), (start, end))
         c.raw.update(m)
-        if m["max_gap_days"] > 1:
-            c.eligible, c.reason = False, f"data gap of {m['max_gap_days']} days in the last 120"
+        if m["max_missing_sessions"] > 0:
+            c.eligible, c.reason = False, (f"data gap: {m['max_missing_sessions']} missing session(s) in the "
+                                           "last 120 bars")
         elif m["zero_volume_share"] > 0.05:
             c.eligible, c.reason = False, f"{m['zero_volume_share']:.0%} zero-volume days"
     eligible = [c for c in cands.values() if c.eligible and "bars" in c.raw]
@@ -226,7 +261,7 @@ def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: Sel
     raw = {
         "liquidity": {c.asset_id: math.log10(c.raw["avg_dollar_volume_30"]) if c.raw.get("avg_dollar_volume_30")
                       else None for c in eligible},
-        "data_quality": {c.asset_id: min(c.raw["bars"], 365) / 365 - c.raw["zero_volume_share"] for c in eligible},
+        "data_quality": {c.asset_id: c.raw["coverage"] - c.raw["zero_volume_share"] for c in eligible},
         "relative_strength": {c.asset_id: c.raw.get("ret60") for c in eligible},
         "momentum": {c.asset_id: c.raw.get("ret20") for c in eligible},
         "trend_quality": {c.asset_id: c.raw.get("adx14") for c in eligible},
@@ -280,9 +315,21 @@ def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: Sel
                 stored.add(c.asset_id)
         ineligible = [c for c in cands.values() if not c.eligible and c.asset_id not in stored
                       and c.reason and "identity not verified" not in c.reason]
-        for c in sorted(ineligible, key=lambda c: -(c.raw.get("day_notional_volume") or 0))[:30]:
+        # Reserved markets are always recorded (the owner should see them); then the most liquid.
+        for c in sorted(ineligible, key=lambda c: (not c.reason.startswith("reserved"),
+                                                   -(c.raw.get("day_notional_volume") or 0)))[:30]:
             _item(conn, run_id, c, None, "ineligible", c.reason)
     return summary(conn, run_id)
+
+
+def _why(c: "Candidate") -> str:
+    """The two strongest and the weakest score components, as within-run percentiles."""
+    comps = sorted(((v["pctile"], k) for k, v in (c.components or {}).items()), reverse=True)
+    if not comps:
+        return ""
+    name = lambda k: k.replace("_", " ")  # noqa: E731
+    top = ", ".join(f"{name(k)} {v:.2f}" for v, k in comps[:2])
+    return f"; strongest: {top}; weakest: {name(comps[-1][1])} {comps[-1][0]:.2f}"
 
 
 def _decide(ranked, cands, incumbents, now, p: SelectionParams) -> dict:
@@ -301,7 +348,8 @@ def _decide(ranked, cands, incumbents, now, p: SelectionParams) -> dict:
     slots = GROUP_SIZE - len(keep)
     while slots > 0 and challengers:
         c = challengers.pop(0)
-        decisions[c.asset_id] = ("add", f"fills an open slot: score {c.score:.3f} (rank by documented weights)")
+        decisions[c.asset_id] = ("add", f"fills an open slot: score {c.score:.3f} (rank by documented weights)"
+                                        + _why(c))
         slots -= 1
     # Replace the weakest incumbent only with a clear margin, after the minimum holding period.
     keep.sort(key=lambda a: score[a])
@@ -314,14 +362,14 @@ def _decide(ranked, cands, incumbents, now, p: SelectionParams) -> dict:
             decisions[aid] = ("drop", f"replaced by {best.coin}: score {score[aid]:.3f} vs {best.score:.3f} "
                                       f"(margin >= {p.replace_margin}, held {held_days} days)")
             decisions[best.asset_id] = ("add", f"replaces {cands[aid].coin}: score {best.score:.3f} vs "
-                                               f"{score[aid]:.3f}")
+                                               f"{score[aid]:.3f}" + _why(best))
             challengers.pop(0)
             keep.remove(aid)
             replacements += 1
     for aid in keep:
         held = (now - parse_utc(incumbents[aid])).days
         decisions[aid] = ("keep", f"retained: score {score[aid]:.3f}; turnover control (held {held} days, "
-                                  f"no challenger ahead by {p.replace_margin})")
+                                  f"no challenger ahead by {p.replace_margin})" + _why(cands[aid]))
     return decisions
 
 
@@ -405,3 +453,22 @@ def history(conn, limit: int = 50) -> list[dict]:
         "SELECT r.run_id, r.created_at, r.status, r.applied_by, i.asset_id, i.provider_symbol, i.decision, i.reason"
         " FROM atlas_selection_items i JOIN atlas_selection_runs r USING (run_id)"
         " WHERE i.decision IN ('add','drop') ORDER BY r.created_at DESC LIMIT ?", (limit,))]
+
+
+def latest_item(conn, asset_id: str) -> dict | None:
+    """The most recent selection decision recorded for an instrument, with its run."""
+    r = conn.execute(
+        "SELECT i.*, r.created_at AS run_created_at, r.status AS run_status FROM atlas_selection_items i"
+        " JOIN atlas_selection_runs r USING (run_id) WHERE i.asset_id=? ORDER BY r.created_at DESC, i.rowid DESC"
+        " LIMIT 1", (asset_id,)).fetchone()
+    if r is None:
+        return None
+    d = dict(r)
+    d["components"] = json.loads(d.pop("components_json") or "{}")
+    return d
+
+
+def pending_run(conn) -> dict | None:
+    r = conn.execute("SELECT * FROM atlas_selection_runs WHERE status='proposed' ORDER BY created_at DESC"
+                     " LIMIT 1").fetchone()
+    return dict(r) if r else None

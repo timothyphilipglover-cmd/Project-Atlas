@@ -202,7 +202,7 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
     cal = calendar_for(key.asset_class, key.venue)
     base = {
         "run_id": run_id, "asset_id": key.asset_id, "asset_class": key.asset_class, "horizon": h,
-        "horizon_unit": horizon_unit(key.asset_class), "created_at": utc_iso(datetime.now(as_of.tzinfo)),
+        "horizon_unit": horizon_unit(key.asset_class, key.venue), "created_at": utc_iso(datetime.now(as_of.tzinfo)),
         "as_of": utc_iso(as_of), "convention_version": CONVENTION_VERSION, "neutral_band": settings.band,
         "calendar_version": calendar_version(),
         "model_id": model.model_id, "model_version": model.version, "model_role": role,

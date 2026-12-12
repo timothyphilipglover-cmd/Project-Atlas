@@ -69,7 +69,7 @@ def cmd_sim_summary(ctx) -> int:
 
 
 def cmd_ui_serve(ctx) -> int:
-    return serve(ctx.data_dir, ctx.config, open_browser=ctx.args.open)
+    return serve(ctx.data_dir, ctx.config, open_browser=ctx.args.open, port=ctx.args.port)
 
 
 def cmd_ui_export(ctx) -> int:
@@ -78,7 +78,9 @@ def cmd_ui_export(ctx) -> int:
     dash = Dashboard(ctx.data_dir, ctx.config, ctx.clock)
     conn = dash.conn()
     try:
-        pages = {"index": dash.overview(conn), "accuracy": dash.accuracy(conn),
+        pages = {"index": dash.overview(conn), "markets": dash.markets(conn),
+                 "intelligence": dash.intelligence(conn), "performance": dash.performance(conn),
+                 "notifications": dash.notifications(conn), "accuracy": dash.accuracy(conn),
                  "portfolio": dash.portfolio(conn), "traders": dash.traders(conn),
                  "settings": dash.settings(conn)}
     finally:
@@ -117,6 +119,7 @@ def register(sub) -> None:
     ui = sub.add_parser("ui", help="local dashboard (loopback only)").add_subparsers(dest="sub", required=True)
     srv = ui.add_parser("serve")
     srv.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
+    srv.add_argument("--port", type=int, help="loopback port (default from config; 0 = any free port)")
     srv.set_defaults(fn=cmd_ui_serve)
     ex = ui.add_parser("export", help="write read-only HTML snapshots")
     ex.add_argument("--out")

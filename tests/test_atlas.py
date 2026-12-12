@@ -268,3 +268,36 @@ def test_address_import_is_idempotent_and_study_is_descriptive(conn):
     s = traders.study(conn, "trader-a", NOW)
     assert s["closed_trades"] == 1 and abs(s["mean_return_closed"] - 0.1) < 1e-9
     assert s["sources"][0]["source"] == hl_traders.SOURCE
+
+
+def test_holiday_weekends_are_not_gaps_for_tradexyz_markets():
+    from market_intelligence.atlas.selection import _bar_metrics
+    from market_intelligence.calendars import calendar_for
+
+    cal = calendar_for("crypto", "HLXYZ")
+    days = cal.sessions(date(2026, 1, 2), date(2026, 7, 31))          # includes MLK, Presidents', Good Friday
+    rows = [{"session_date": d.isoformat(), "open": 10 + i * 0.01, "high": 10.2 + i * 0.01, "low": 9.8 + i * 0.01,
+             "close": 10 + i * 0.01, "volume": 1000} for i, d in enumerate(days)]
+    m = _bar_metrics(rows, cal, (days[0], days[-1]))
+    assert m["max_missing_sessions"] == 0 and m["coverage"] == 1.0
+    holes = rows[:50] + rows[51:]                                     # one real missing session
+    assert _bar_metrics(holes, cal, (days[0], days[-1]))["max_missing_sessions"] == 1
+    crypto = [{"session_date": (date(2026, 1, 1) + timedelta(days=i)).isoformat(), "open": 1, "high": 1.1,
+               "low": 0.9, "close": 1 + (i % 3) * 0.01, "volume": 5} for i in range(200)]
+    assert _bar_metrics(crypto, calendar_for("crypto", "HYPERLIQUID"))["max_missing_sessions"] == 0
+    del crypto[100]
+    assert _bar_metrics(crypto, calendar_for("crypto", "HYPERLIQUID"))["max_missing_sessions"] == 1
+
+
+def test_discovery_never_preempts_an_owner_decision(conn):
+    res = allocation.resolve_entries(["SPACEX"], catalogue(), names)
+    allocation.store(conn, res, NOW)
+    assert any(c.get("coin") == "xyz:SPCX" for c in allocation.rows(conn)[0]["candidates"])
+
+    class Prov:
+        def catalogue(self, refresh=False):
+            return catalogue()
+
+    out = selection.run_selection(conn, Prov(), NOW, history_fetcher=lambda k, s, e: [], sleep=NOSLEEP)
+    spcx = [i for i in out["items"] if i["provider_symbol"] == "xyz:SPCX"]
+    assert spcx and spcx[0]["decision"] == "ineligible" and "SPACEX" in spcx[0]["reason"]

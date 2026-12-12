@@ -76,6 +76,22 @@ def cmd_ingest(ctx) -> int:
     return 0 if ok and not unrouted else 11
 
 
+def cmd_quotes(ctx) -> int:
+    """Refresh the latest venue marks (live/delayed/stale) and print them. Not daily bars."""
+    from .data.quotes import latest_quotes, refresh_quotes
+
+    now = ctx.clock.now()
+    stored = 0 if ctx.args.no_refresh else refresh_quotes(ctx.conn, ctx.config.providers.enabled, {}, now)
+    quotes = latest_quotes(ctx.conn, now)
+    lines = [f"{stored} quotes refreshed" if not ctx.args.no_refresh else "stored quotes (not refreshed)"]
+    for aid, q in sorted(quotes.items()):
+        detail = json.loads(q["detail_json"] or "{}")
+        lines.append(f"  {aid:<34} {q['price']:>14,.6g}  {q['state']:<11} {q['observed_at']}  "
+                     f"{detail.get('pricing', '')}")
+    ctx.emit({"refreshed": stored, "quotes": quotes}, "\n".join(lines))
+    return 0
+
+
 def cmd_import_csv(ctx) -> int:
     a = ctx.args
     key = AssetKey.from_id(a.asset)
@@ -312,6 +328,9 @@ def register(sub) -> None:
     ing.add_argument("--start", help="YYYY-MM-DD (forces a range fetch)")
     ing.add_argument("--end", help="YYYY-MM-DD")
     ing.set_defaults(fn=cmd_ingest)
+    qt = data.add_parser("quotes", help="refresh and show the latest venue marks (live/delayed/stale)")
+    qt.add_argument("--no-refresh", action="store_true", help="show stored quotes without a network call")
+    qt.set_defaults(fn=cmd_quotes)
     imp = data.add_parser("import-csv", help="import a user-provided daily OHLCV CSV")
     imp.add_argument("file")
     imp.add_argument("--asset", required=True)

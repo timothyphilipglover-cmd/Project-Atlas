@@ -19,3 +19,6 @@ config/*.local.toml
 .env
 .env.*
 !.env.example
+
+# Atlas.app build output
+macos/build/

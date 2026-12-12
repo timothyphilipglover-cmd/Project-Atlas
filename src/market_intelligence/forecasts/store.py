@@ -100,3 +100,28 @@ def revise(conn, original_id: str, changes: dict, reason: str) -> str:
     with write_transaction(conn):
         insert_forecast(conn, rec)
     return rec["forecast_id"]
+
+
+def state_changes(conn, limit: int = 20, asset_id: str | None = None, horizon: int | None = 1) -> list[dict]:
+    """Research-state transitions of the active model, newest first (from the immutable history)."""
+    where, params = ["model_role = 'active'"], []
+    if asset_id:
+        where.append("asset_id = ?")
+        params.append(asset_id)
+    if horizon:
+        where.append("horizon = ?")
+        params.append(horizon)
+    sql = ("SELECT asset_id, horizon, as_of, research_state, prev_state, forecast_id, reference_price, state_reason"
+           " FROM (SELECT asset_id, horizon, as_of, research_state, forecast_id, reference_price, state_reason,"
+           " LAG(research_state) OVER (PARTITION BY asset_id, horizon ORDER BY as_of, revision) AS prev_state"
+           f" FROM forecasts WHERE {' AND '.join(where)})"
+           " WHERE prev_state IS NOT NULL AND prev_state <> research_state ORDER BY as_of DESC LIMIT ?")
+    return [dict(r) for r in conn.execute(sql, (*params, limit))]
+
+
+def forecast_history(conn, asset_id: str, horizon: int = 1, limit: int = 30) -> list[dict]:
+    """Recent active forecasts for one asset and horizon, newest first."""
+    return [dict(r) for r in conn.execute(
+        "SELECT forecast_id, as_of, research_state, predicted_direction, probability_up, probability_status,"
+        " reference_price, state_reason FROM forecasts WHERE asset_id=? AND horizon=? AND model_role='active'"
+        " ORDER BY as_of DESC, revision DESC LIMIT ?", (asset_id, horizon, limit))]

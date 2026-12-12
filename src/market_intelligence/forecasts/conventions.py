@@ -31,8 +31,18 @@ CONVENTION_VERSION = "conv-v2"
 MISSING_GRACE_SESSIONS = 3
 
 
-def horizon_unit(asset_class: str) -> str:
-    return "session" if asset_class == "stock" else "24h"
+def horizon_unit(asset_class: str, venue: str | None = None) -> str:
+    """'session' when the instrument's calendar has sessions (stocks, trade.xyz perps), else '24h'."""
+    if asset_class == "stock":
+        return "session"
+    if venue is not None:
+        from ..calendars import calendar_for
+
+        try:
+            return "24h" if calendar_for(asset_class, venue).code.startswith("CRYPTO") else "session"
+        except Exception:
+            return "24h"
+    return "24h"
 
 
 def endpoint_session(cal: Calendar, reference: date, n: int) -> date:
