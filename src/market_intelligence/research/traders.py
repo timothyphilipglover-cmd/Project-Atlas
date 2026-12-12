@@ -138,15 +138,32 @@ def study(conn: sqlite3.Connection, trader_id: str, now: datetime) -> dict:
     closed = [r for r in rows if r["closed_at"] and r["realized_return"] is not None]
     wins = [r for r in closed if r["realized_return"] > 0]
     longs = sum(1 for r in rows if r["side"] == "long")
+    holds = sorted(r["holding_days"] for r in rows if r["holding_days"] is not None)
+    rets = [r["realized_return"] for r in closed]
+    mean = sum(rets) / len(rets) if rets else None
+    sd = (sum((x - mean) ** 2 for x in rets) / (len(rets) - 1)) ** 0.5 if len(rets) > 1 else None
+    by_asset: dict[str, int] = {}
+    for r in rows:
+        by_asset[r["asset_id"]] = by_asset.get(r["asset_id"], 0) + 1
+    q = (lambda xs, f: xs[min(len(xs) - 1, int(f * len(xs)))] if xs else None)
+    sources = [dict(x) for x in conn.execute(
+        "SELECT source, file_name, imported_at FROM trader_imports WHERE trader_id=? ORDER BY id DESC LIMIT 5",
+        (trader_id,))]
     payload = {
         "trader_id": trader_id, "trades": len(rows), "closed_trades": len(closed),
         "open_trades": len(rows) - len(closed), "long_share": round(longs / len(rows), 3),
         "win_rate_closed": round(len(wins) / len(closed), 3) if closed else None,
-        "median_holding_days": sorted(r["holding_days"] for r in closed)[len(closed) // 2] if closed else None,
+        "median_holding_days": q(holds, 0.5),
+        "holding_days_p25_p75": [q(holds, 0.25), q(holds, 0.75)] if holds else None,
+        "mean_return_closed": round(mean, 5) if mean is not None else None,
+        "return_sd_closed": round(sd, 5) if sd is not None else None,
+        "worst_closed_return": round(min(rets), 5) if rets else None,
+        "asset_preferences": sorted(by_asset.items(), key=lambda kv: -kv[1])[:10],
         "missing_price_trades": sum(1 for r in rows if "missing_prices" in (r["flags"] or "")),
-        "assets": sorted({r["asset_id"] for r in rows})[:20],
+        "first_trade": rows[0]["opened_at"], "last_trade": rows[-1]["opened_at"],
+        "assets": sorted(by_asset)[:20], "sources": sources,
         "selection_bias_warning": SELECTION_WARNING,
-        "note": "descriptive historical study only; not a recommendation and not a ranking",
+        "note": "descriptive historical study only; not a recommendation and not a ranking; never copied",
     }
     conn.execute("INSERT INTO trader_studies (trader_id, created_at, payload_json, feature_status, note)"
                  " VALUES (?,?,?,'inactive',?)",

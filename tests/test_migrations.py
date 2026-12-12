@@ -101,8 +101,9 @@ def test_schema_identifier_columns_immutable(conn):
 def test_schema_trigger_backstops_cap_at_50(conn):
     for i in range(50):
         _insert(conn, asset_id=f"crypto:VENUE:C{i:02d}:USD", asset_class="crypto",
-                venue="VENUE", symbol=f"C{i:02d}")
-    with pytest.raises(sqlite3.IntegrityError, match="watchlist_limit"):
+                venue="VENUE", symbol=f"C{i:02d}", watch_group="atlas" if i >= 40 else "personal")
+    # Either backstop may fire first: the combined cap of 50 or the 40 personal cap.
+    with pytest.raises(sqlite3.IntegrityError, match="watchlist_limit|group_limit"):
         _insert(conn)
 
 

@@ -46,12 +46,19 @@ json = false
 redact = true
 
 [providers]
-# Order = preference. "fixture" is synthetic demo data. "legend" is registered
-# but inactive until its access and terms are verified (docs/providers/legend.md).
-enabled = ["fixture"]
+# Order = preference.
+# "hyperliquid": public read-only market data for the owner's instruments (no account).
+# "fixture": synthetic demo data, served only to demo assets (source = "fixture").
+# "tiingo": listed US stocks/ETFs with your own key in the macOS Keychain. Its Terms forbid
+#   storing data and backtesting on Starter/trial plans, so it needs tiingo_plan = "power".
+# "legend": registered but inactive (no public data API; docs/providers/legend.md).
+enabled = ["hyperliquid", "fixture"]
+tiingo_plan = "none"
 
 [alerts]
-# Strong-state alerts stay off until validated gates exist and you opt in.
+# Opt-in. Even when on, macOS notifications fire only for validated BUY/SELL research
+# states (never HOLD by default, never NO ACTION) and never from stale data. Settings in
+# the app (or `bin/atlas alerts on|off`) override this default at runtime.
 enabled = false
 cooldown_minutes = 240
 quiet_start = "22:00"

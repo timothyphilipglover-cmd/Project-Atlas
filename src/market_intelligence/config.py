@@ -18,7 +18,11 @@ from typing import Any
 from .errors import ConfigError
 
 HARD_MAX_ASSETS = 50
-KNOWN_PROVIDERS = ("fixture", "legend")  # legend is registered but inactive (unverified)
+# hyperliquid: public read-only market data; tiingo: listed stocks, needs the owner's key in the
+# macOS Keychain AND a plan whose terms allow storage and backtesting (tiingo_plan = "power", see
+# docs/providers/tiingo.md); fixture: synthetic demo data (demo assets only); legend: inactive,
+# see docs/providers/legend.md.
+KNOWN_PROVIDERS = ("hyperliquid", "tiingo", "fixture", "legend")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 # Matches whole key names or their final component (api_key, auth_token, password,
 # client_secret) but not unrelated names such as max_tokens or token_budget.
@@ -70,7 +74,11 @@ class LoggingSection:
 
 @dataclass(frozen=True)
 class ProvidersSection:
-    enabled: tuple[str, ...] = ("fixture",)
+    enabled: tuple[str, ...] = ("hyperliquid", "fixture")
+    # Tiingo's Terms (updated 2026-12-03) forbid persistent storage (§1.6(a)) and backtesting /
+    # predictive models (§1.7(c)) on Starter and trial plans. Atlas stores bars and backtests, so
+    # Tiingo can be enabled only when the owner states they hold a Power plan.
+    tiingo_plan: str = "none"
 
 
 @dataclass(frozen=True)
@@ -293,6 +301,14 @@ def _validate(cfg: Config) -> None:
             "providers.enabled",
             f"unknown or unverified provider(s) {unknown}; available: {list(KNOWN_PROVIDERS)}",
         )
+    if cfg.providers.tiingo_plan not in ("none", "power"):
+        raise ConfigError("providers.tiingo_plan", 'must be "none" or "power"')
+    if "tiingo" in cfg.providers.enabled and cfg.providers.tiingo_plan != "power":
+        raise ConfigError(
+            "providers.tiingo_plan",
+            "Tiingo's Terms forbid storing data and backtesting on Starter/trial plans (§1.6(a), §1.7(c)); "
+            'enable tiingo only with a Power plan and tiingo_plan = "power"',
+        )
     from .research.base import MODULES
 
     unknown_modules = [m for m in cfg.research.modules if m not in MODULES]
@@ -339,7 +355,3 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("ui.host", "the dashboard binds to loopback only")
     if not 1024 <= cfg.ui.port <= 65535:
         raise ConfigError("ui.port", "must be between 1024 and 65535")
-    if cfg.alerts.enabled:
-        raise ConfigError(
-            "alerts.enabled", "alerts stay disabled until research gates are validated"
-        )

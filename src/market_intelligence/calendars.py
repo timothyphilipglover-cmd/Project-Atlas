@@ -25,7 +25,7 @@ from functools import cached_property
 from pathlib import Path
 from zoneinfo import TZPATH, ZoneInfo
 
-CALENDAR_SET_VERSION = "cal-2026.12.12"
+CALENDAR_SET_VERSION = "cal-2026.12.12.2"  # .1: adds ARCX; .2: adds HLXYZ (trade.xyz perps, UTC weekdays)
 LEGACY_VERSION = "cal-v1"
 SESSION_STATES = ("open", "early_close", "special")
 
@@ -89,6 +89,7 @@ class Calendar:
     note: str = ""
     version: str = CALENDAR_SET_VERSION
     lenient: bool = False  # cal-v1 semantics: every non-holiday weekday is a session
+    utc_days: bool = False  # sessions are whole UTC days (00:00–24:00), on weekdays only
 
     @property
     def zone(self) -> ZoneInfo:
@@ -132,13 +133,13 @@ class Calendar:
         return s in SESSION_STATES or (s == "unknown" and d.weekday() < 5)
 
     def session_close_utc(self, d: date) -> datetime:
-        if self.continuous:
+        if self.continuous or self.utc_days:
             return datetime.combine(d + timedelta(days=1), time(0), tzinfo=timezone.utc)
         local = self._early.get(d, self.close_time)
         return datetime.combine(d, local, tzinfo=self.zone).astimezone(timezone.utc)
 
     def session_open_utc(self, d: date) -> datetime:
-        if self.continuous:
+        if self.continuous or self.utc_days:
             return datetime.combine(d, time(0), tzinfo=timezone.utc)
         return datetime.combine(d, self.open_time, tzinfo=self.zone).astimezone(timezone.utc)
 
@@ -200,6 +201,23 @@ _CALENDARS = {
                      "confirms Thanksgiving 2026. Nasdaq's own calendar page was not retrievable",
                      note="verified 2024–2028 from the NYSE Group schedule (Nasdaq's own calendar "
                           "not retrieved); holidays and 1:00 p.m. early closes"),
+    # trade.xyz perpetuals on Hyperliquid (venue HLXYZ): one bar per UTC day, as Hyperliquid
+    # serves them. Weekend days are excluded: from Friday evening to Sunday evening ET every
+    # xyz market is priced by trade.xyz's internal oracle (30-min EMA), not by the market it
+    # references, so weekend bars are not evidence about the underlying. NYSE holidays are
+    # excluded for the same reason (US equities, ETFs and index futures are closed). The
+    # weekday UTC close (19:00/20:00 ET) falls inside the external pricing window.
+    "HLXYZ": Calendar("HLXYZ", "UTC", time(0), time(0), utc_days=True, holidays=_NYSE_HOLIDAYS,
+                      verified_from=date(2024, 1, 1), verified_to=date(2028, 12, 31), status="verified",
+                      source="docs.trade.xyz oracle-price, external-price and specification index "
+                             "(retrieved 2026-12-12); " + _NYSE_SOURCE,
+                      note="UTC-day bars on weekdays; weekends and NYSE holidays excluded (internal "
+                           "oracle pricing). Non-US index markets (JP225, KR200, NIFTY) keep their own "
+                           "local holidays, which are not encoded"),
+    # NYSE Arca equities (e.g. SOXL) follow the NYSE Group holiday and early-close releases.
+    "ARCX": Calendar("ARCX", **_US, source=_NYSE_SOURCE + " (NYSE Arca is an NYSE Group market)",
+                     note="verified 2024–2028 from the NYSE Group schedule; holidays and 1:00 p.m. "
+                          "early closes"),
     "XETR": Calendar("XETR", "Europe/Berlin", time(17, 30), time(9, 0), holidays=_XETR_HOLIDAYS,
                      special_days=_XETR_SPECIAL, verified_from=date(2026, 1, 1),
                      verified_to=date(2028, 12, 31), status="verified",
@@ -240,7 +258,7 @@ _CURRENT = object()
 def calendar_for(asset_class: str, venue: str, version=_CURRENT) -> Calendar:
     """The current calendar, or the frozen cal-v1 one when `version` is None/'cal-v1'."""
     if asset_class == "crypto":
-        return CRYPTO
+        return _CALENDARS["HLXYZ"] if venue == "HLXYZ" else CRYPTO
     if version is None or version == LEGACY_VERSION:
         return _V1.get(venue) or Calendar(venue, "UTC", time(23, 59), status="legacy", lenient=True,
                                           version=LEGACY_VERSION, note="cal-v1: weekday approximation")
@@ -266,7 +284,7 @@ def coverage() -> list[dict]:
     for c in (CRYPTO, *_CALENDARS.values()):
         out.append({
             "calendar": c.code, "status": c.status, "tz": c.tz,
-            "hours": "24h UTC days" if c.continuous else f"{c.open_time:%H:%M}–{c.close_time:%H:%M} local",
+            "hours": "24h UTC days" if c.continuous else "UTC weekdays" if c.utc_days else f"{c.open_time:%H:%M}–{c.close_time:%H:%M} local",
             "verified_from": c.verified_from.isoformat() if c.verified_from else None,
             "verified_to": c.verified_to.isoformat() if c.verified_to else None,
             "early_closes": [d.isoformat() for d, _ in c.early_closes],

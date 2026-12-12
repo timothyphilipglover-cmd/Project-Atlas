@@ -22,8 +22,9 @@ BTC = AssetKey.parse("crypto", "COINBASE", "BTC", "USD")
 INFO = ProviderInfo("test", "active", "historical", False, "test")
 
 
-def add(repo, key):
-    repo.add(AssetSpec(key.asset_class, key.venue, key.symbol, key.quote_currency), approve=True)
+def add(repo, key, group="personal"):
+    repo.add(AssetSpec(key.asset_class, key.venue, key.symbol, key.quote_currency, watch_group=group),
+             approve=True)
 
 
 def row(d, o=10, h=11, lo=9, c=10.5, v=100, **kw):
@@ -248,8 +249,8 @@ def test_rate_limiter_spaces_calls():
 
 def test_fifty_asset_cap_with_ingest(repo, conn):
     keys = [AssetKey.parse("crypto", "COINBASE", f"T{i:03d}", "USD") for i in range(50)]
-    for k in keys:
-        add(repo, k)
+    for i, k in enumerate(keys):
+        add(repo, k, "atlas" if i >= 40 else "personal")
     report = ingest(conn, FixtureProvider(), keys, FixedClock(NOW), start=date(2025, 6, 1))
     assert report.status == "ok"
     assert conn.execute("SELECT count(DISTINCT asset_id) FROM observations").fetchone()[0] == 50

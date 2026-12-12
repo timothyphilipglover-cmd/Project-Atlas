@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from market_intelligence.alerts.engine import (AlertConfig, NotificationPermission, evaluate,
-                                               in_quiet_hours, send_test)
+                                               in_quiet_hours, permission_status, send_test,
+                                               set_alerts_enabled, set_muted)
 from market_intelligence.clock import FixedClock
 from market_intelligence.config import Config
 from market_intelligence.data.ingest import ingest
@@ -46,7 +47,8 @@ class FakeNotifier:
 
 @pytest.fixture
 def seeded(repo, conn):
-    repo.add(AssetSpec("stock", "XNAS", "AAPL", "USD"), approve=True)
+    # Demo asset: synthetic fixture data is only ever routed to source='fixture' assets.
+    repo.add(AssetSpec("stock", "XNAS", "AAPL", "USD", source="fixture"), approve=True)
     ingest(conn, FixtureProvider(), [AAPL], FixedClock(NOW))
     return conn
 
@@ -56,17 +58,19 @@ def service(conn, clock, notifier=None, config=None, reduce=lambda c: (False, ""
                    sleep=lambda s: None, reduce_check=reduce)
 
 
-def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of="2025-06-30T23:00:00+00:00"):
+def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of="2025-06-30T23:00:00+00:00",
+                    deadline="2025-07-08T20:00:00+00:00", prob_status="calibrated"):
     f = conn.execute("SELECT * FROM observations WHERE asset_id=? ORDER BY session_date DESC LIMIT 1",
                      (AAPL.asset_id,)).fetchone()
     rec = {
         "asset_id": AAPL.asset_id, "asset_class": "stock", "horizon": horizon, "horizon_unit": "session",
         "created_at": as_of, "as_of": as_of, "reference_obs_id": f["id"],
         "reference_session": f["session_date"], "reference_price": f["close"], "reference_source": "fixture",
-        "endpoint_session": "2025-07-05", "evaluation_deadline": "2025-07-08T20:00:00+00:00",
+        "endpoint_session": "2025-07-05", "evaluation_deadline": deadline,
         "convention_version": "conv-v1", "neutral_band": 0.0, "model_id": "test", "model_version": "1",
         "model_role": "active", "feature_version": "f", "predicted_direction": "up",
-        "probability_up": 0.7, "probability_status": "calibrated", "research_state": state,
+        "probability_up": 0.7 if prob_status == "calibrated" else None, "probability_status": prob_status,
+        "research_state": state,
         "state_reason": "validated gate", "features_json": {}, "evidence_json": ["trend +"],
         "counter_evidence_json": [], "regime_json": {}, "data_quality_json": {"freshness": "current"},
         "invalidation_json": [], "provenance_json": {}, "is_synthetic": 1,
@@ -79,7 +83,7 @@ def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of
     if state == "STRONG_SELL":
         rec["strong_sell_kind"] = "bearish_view"
         rec["predicted_direction"] = "down"
-        rec["probability_up"] = 0.3
+        rec["probability_up"] = 0.3 if prob_status == "calibrated" else None
     insert_forecast(conn, rec)
     return rec["forecast_id"]
 
@@ -199,8 +203,10 @@ def test_strong_state_alerts_once_and_deduplicates(seeded):
     out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
     assert out["queued"] == 1 and len(notifier.sent) == 1
     title, body = notifier.sent[0]
-    assert "STRONG_BUY" in title and "Research / simulation only" in body
-    assert "SYNTHETIC" in body
+    # User-facing state is BUY (STRONG_BUY is the internal classification).
+    assert title == "Atlas — BUY AAPL" and "STRONG" not in title
+    assert "Research / simulation only" in body and "SYNTHETIC" in body
+    assert "p(up) 0.70 calibrated" in body and "ref " in body and "2 sessions" in body
     again = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
     assert again["queued"] == 0 and again["suppressed"] >= 1
 
@@ -231,9 +237,9 @@ def test_no_action_and_hold_never_alert(seeded):
 
 
 def test_quiet_hours_suppress_delivery(seeded):
-    strong_forecast(seeded)
-    notifier = FakeNotifier()
     now = datetime.now(timezone.utc)
+    strong_forecast(seeded, deadline=(now + timedelta(days=3)).isoformat())
+    notifier = FakeNotifier()
     local = now.astimezone()
     start = local.strftime("%H:%M")
     end = ((local + timedelta(hours=2)).strftime("%H:%M"))
@@ -261,9 +267,52 @@ def test_invalidations_alert_without_touching_forecasts(seeded):
     cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
     out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
     assert out["invalidations"] == 1
-    assert any("INVALIDATED" in t for t, _ in notifier.sent)
+    # Recorded for the notification centre; system notifications are for BUY/SELL only.
+    assert not any("INVALIDATED" in t for t, _ in notifier.sent)
+    row = seeded.execute("SELECT delivered, suppressed FROM alerts WHERE kind='invalidation'").fetchone()
+    assert tuple(row) == (0, "dashboard_only")
     assert seeded.execute("SELECT research_state FROM forecasts WHERE forecast_id=?", (fid,)).fetchone()[0] == "STRONG_BUY"
     assert evaluate(seeded, cfg, notifier, NOW.replace(hour=12))["invalidations"] == 0
+
+
+def test_runtime_switch_overrides_config_and_mutes_are_per_asset(seeded):
+    strong_forecast(seeded)
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=False, quiet_start="00:00", quiet_end="00:01")
+    set_alerts_enabled(seeded, True, NOW)
+    set_muted(seeded, AAPL.asset_id, True, NOW)
+    out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert out["muted"] == 1 and notifier.sent == []
+    set_muted(seeded, AAPL.asset_id, False, NOW)
+    assert evaluate(seeded, cfg, notifier, NOW.replace(hour=12))["queued"] == 1
+    set_alerts_enabled(seeded, False, NOW)
+    assert evaluate(seeded, AlertConfig(enabled=True), notifier, NOW.replace(hour=12))["disabled"] == 1
+
+
+def test_stale_or_expired_forecasts_never_alert(seeded):
+    fid = strong_forecast(seeded)
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
+    # Past the evaluation deadline (2025-07-08T20:00Z): expired, no alert.
+    out = evaluate(seeded, cfg, notifier, datetime(2025, 7, 9, 12, tzinfo=timezone.utc))
+    assert out["stale"] == 1 and notifier.sent == [] and fid
+
+
+def test_uncalibrated_probability_is_not_shown(seeded):
+    strong_forecast(seeded, prob_status="not_calibrated")
+    notifier = FakeNotifier()
+    evaluate(seeded, AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01"), notifier,
+             NOW.replace(hour=12))
+    body = notifier.sent[0][1]
+    assert "NOT CALIBRATED" in body and "p(up)" not in body
+
+
+def test_permission_status_reports_last_attempt(seeded):
+    assert permission_status(seeded)["status"] == "unknown"
+    send_test(seeded, FakeNotifier(fail=True), NOW)
+    assert permission_status(seeded)["status"] == "denied"
+    send_test(seeded, FakeNotifier(), NOW + timedelta(minutes=1))
+    assert permission_status(seeded)["status"] == "allowed"
 
 
 def test_test_notification_is_labelled(seeded):

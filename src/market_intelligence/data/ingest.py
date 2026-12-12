@@ -178,6 +178,27 @@ def _ingest_all(conn, provider, info, keys, report, now, start, end, attempts, b
     return report
 
 
+def route_assets(conn: sqlite3.Connection, keys: list[AssetKey], enabled, instances: dict | None = None):
+    """Group assets by the provider that serves them (see providers.provider_for).
+
+    Returns ([(provider, [keys])...], [asset_ids with no enabled provider]). Fixture (demo)
+    assets only ever go to the fixture provider, and real assets never do.
+    """
+    from ..providers import provider_for
+
+    instances = instances if instances is not None else {}
+    sources = {r[0]: r[1] for r in conn.execute("SELECT asset_id, source FROM assets")}
+    groups: dict[str, tuple] = {}
+    unrouted = []
+    for key in keys:
+        prov = provider_for(key, sources.get(key.asset_id, "user"), enabled, instances)
+        if prov is None:
+            unrouted.append(key.asset_id)
+            continue
+        groups.setdefault(prov.name, (prov, []))[1].append(key)
+    return [(p, ks) for p, ks in groups.values()], unrouted
+
+
 def _store(conn, bar: Bar, run_id: int, now) -> str:
     """'inserted', 'duplicate' (identical re-delivery) or 'corrected': a re-delivery that
     disagrees with the stored bar is kept as an explicit correction record. The stored

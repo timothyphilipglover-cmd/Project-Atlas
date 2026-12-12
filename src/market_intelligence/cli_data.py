@@ -9,11 +9,11 @@ from pathlib import Path
 
 from .calendars import calendar_for
 from .data.corporate_actions import all_actions, coverage, effective_actions, import_actions
-from .data.ingest import ingest
+from .data.ingest import ingest, route_assets
 from .data.manual_import import ImportRefused, import_csv, inspect_csv
 from .data.store import assess_freshness, load_series, preferred_provider
 from .errors import InvalidAssetError
-from .providers import REGISTERED, get_provider
+from .providers import REGISTERED
 from .registry import AssetKey
 
 
@@ -53,20 +53,27 @@ def cmd_providers(ctx) -> int:
 
 def cmd_ingest(ctx) -> int:
     a = ctx.args
-    name = a.provider or ctx.config.providers.enabled[0]
-    if name not in ctx.config.providers.enabled:
-        print(f"error: provider {name!r} is not enabled in config", file=sys.stderr)
+    if a.provider and a.provider not in ctx.config.providers.enabled:
+        print(f"error: provider {a.provider!r} is not enabled in config", file=sys.stderr)
         return 4
-    provider = get_provider(name)
     keys = _keys(ctx, a.asset)
-    report = ingest(ctx.conn, provider, keys, ctx.clock, start=_date(a.start), end=_date(a.end),
-                    attempts=ctx.config.data.fetch_attempts)
-    d = report.to_dict()
-    ctx.emit(d, f"ingest run {d['run_id']} [{d['provider']}] {d['status']}: {d['assets']} assets, "
-                f"{d['received']} rows received, {d['inserted']} inserted, {d['duplicates']} duplicate, "
-                f"{d['rejected']} rejected"
-                + "".join(f"\n  {k}: {v}" for k, v in d["errors"].items()))
-    return 0 if report.status in ("ok", "partial") else 11
+    enabled = (a.provider,) if a.provider else ctx.config.providers.enabled
+    groups, unrouted = route_assets(ctx.conn, keys, enabled)
+    reports, lines = [], []
+    for provider, batch in groups:
+        report = ingest(ctx.conn, provider, batch, ctx.clock, start=_date(a.start), end=_date(a.end),
+                        attempts=ctx.config.data.fetch_attempts)
+        d = report.to_dict()
+        reports.append(d)
+        lines.append(f"ingest run {d['run_id']} [{d['provider']}] {d['status']}: {d['assets']} assets, "
+                     f"{d['received']} rows received, {d['inserted']} inserted, {d['duplicates']} duplicate, "
+                     f"{d['rejected']} rejected" + "".join(f"\n  {k}: {v}" for k, v in d["errors"].items()))
+    if unrouted:
+        lines.append(f"no enabled provider serves: {', '.join(unrouted)}")
+    ctx.emit(reports[0] if len(reports) == 1 and not unrouted else {"runs": reports, "unrouted": unrouted},
+             "\n".join(lines) or "nothing to ingest")
+    ok = reports and all(r["status"] in ("ok", "partial") for r in reports)
+    return 0 if ok and not unrouted else 11
 
 
 def cmd_import_csv(ctx) -> int:

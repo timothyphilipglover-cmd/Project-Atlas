@@ -1,10 +1,15 @@
-"""Legend adapter — INACTIVE.
+"""Legend adapter — INACTIVE (verified 2026-12-12; docs/providers/legend.md).
 
-Legend's interfaces, coverage and data terms have not been verified (see
-docs/providers/legend.md). Until they are, this adapter only defines the
-contract and refuses every request. It never guesses endpoints, scrapes, or
-asks for credentials. Users can bring permitted Legend exports through the
-manual CSV import instead (providers.manual_csv), with provenance recorded.
+Legend (legend.trade, Many Labs Inc) is a social and copy-trading front end that
+executes on Hyperliquid. Its only documented API is an account-scoped Trading API (order
+placement on by default; read-only keys optional) with no market-data, leaderboard or
+profile endpoints, and its Terms prohibit bots, scripts, scraping and data-mining without
+written consent. Atlas therefore never calls Legend: this adapter defines the contract and
+refuses every request. It never guesses endpoints, scrapes, or asks for credentials.
+
+Trader research uses the same on-chain activity directly from Hyperliquid's public Info
+API for 0x addresses the owner selects (research/traders + providers/hyperliquid), and
+permitted exports can still come in through the manual CSV import with provenance.
 """
 
 from __future__ import annotations
@@ -15,8 +20,8 @@ from ..registry import AssetKey
 from .base import ProviderInfo, ProviderUnavailable
 
 REASON = (
-    "Legend access, interfaces and storage terms are unverified; adapter inactive. "
-    "Use manual CSV import of a permitted export instead."
+    "Legend has no public data API and its Terms prohibit automated access without written "
+    "consent; adapter inactive. Selected traders are researched from Hyperliquid public data."
 )
 
 

@@ -41,7 +41,16 @@ def test_no_order_or_copy_trading_code_paths():
     assert not offenders, "possible execution route:\n" + "\n".join(offenders)
 
 
-def test_network_access_is_loopback_only():
+# Remote hosts the code may contact: read-only market-data endpoints only. Hyperliquid's
+# order endpoint (/exchange) and any trading/brokerage host must never appear.
+ALLOWED_REMOTE = {
+    "hyperliquid.py": {"https://api.hyperliquid.xyz/info"},
+    "tiingo.py": {"https://api.tiingo.com/tiingo/daily"},
+    "coingecko.py": {"https://api.coingecko.com/api/v3/search"},  # name -> ticker metadata only
+}
+
+
+def test_network_access_is_limited_to_read_only_data_endpoints():
     urls = []
     for p in PY_FILES:
         for m in re.finditer(r"""["'](https?://[^"'{}]+)""", _source(p)):
@@ -49,11 +58,16 @@ def test_network_access_is_loopback_only():
     remote = [(f, u) for f, u in urls if not re.match(r"https?://(127\.0\.0\.1|localhost)[:/]", u)]
     # research/base.py only *matches* URLs in untrusted text to flag them.
     remote = [(f, u) for f, u in remote if f != "base.py"]
-    assert not remote, remote
+    unexpected = [(f, u) for f, u in remote if u not in ALLOWED_REMOTE.get(f, set())]
+    assert not unexpected, unexpected
+    for p in PY_FILES:
+        src = _source(p)
+        assert "hyperliquid.xyz/exchange" not in src and '"type": "order"' not in src, p.name
     importers = [p.name for p in PY_FILES
                  if re.search(r"^\s*(import|from)\s+(urllib\.request|http\.client|socket|requests|httpx)",
                               _source(p), re.M)]
-    assert set(importers) <= {"ai.py"}, importers  # Ollama on 127.0.0.1 only, off by default
+    # ai.py: Ollama on 127.0.0.1 only, off by default. http.py: the shared provider transport.
+    assert set(importers) <= {"ai.py", "http.py"}, importers
 
 
 def test_dashboard_routes_are_fixed_and_non_trading():

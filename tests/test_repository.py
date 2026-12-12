@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from market_intelligence.db import connect, migrate_database
@@ -16,7 +18,8 @@ def spec(cls="stock", venue="XNAS", symbol="AAPL", quote="USD", **kw):
 
 
 def crypto(i):
-    return spec("crypto", "COINBASE", f"T{i:03d}", "USD")
+    # The first 40 fill the personal group; the last 10 the Atlas-selected group (40 + 10 = 50).
+    return spec("crypto", "COINBASE", f"T{i:03d}", "USD", watch_group="atlas" if i >= 40 else "personal")
 
 
 # --- identifiers -------------------------------------------------------------
@@ -181,7 +184,8 @@ def test_watchlist_limit(repo):
 def test_limit_counts_stocks_and_crypto_combined(repo):
     for i in range(25):
         repo.add(crypto(i), approve=True)
-        repo.add(spec(symbol=f"S{i:03d}"), approve=True)
+        repo.add(spec(symbol=f"S{i:03d}", watch_group="atlas" if i >= 15 else "personal"), approve=True)
+    assert repo.count_active("personal") == 40 and repo.count_active("atlas") == 10
     with pytest.raises(WatchlistLimitError):
         repo.add(spec(symbol="EXTRA"), approve=True)
 
@@ -236,3 +240,69 @@ def test_add_many_requires_approval(repo):
     with pytest.raises(ApprovalRequired):
         repo.add_many([spec()], approve=False)
     assert repo.count_active() == 0
+
+
+# --- groups: 40 personal + 10 Atlas-selected ------------------------------------
+
+def test_personal_group_capped_at_40(repo):
+    for i in range(40):
+        repo.add(crypto(i), approve=True)
+    with pytest.raises(WatchlistLimitError, match="personal group is full"):
+        repo.add(spec(), approve=True)
+    repo.add(spec(watch_group="atlas"), approve=True)  # the Atlas group still has room
+    assert (repo.count_active("personal"), repo.count_active("atlas")) == (40, 1)
+
+
+def test_atlas_group_capped_at_10(repo):
+    for i in range(10):
+        repo.add(spec(symbol=f"A{i:02d}", watch_group="atlas"), approve=True)
+    with pytest.raises(WatchlistLimitError, match="atlas group is full"):
+        repo.add(spec(symbol="A99", watch_group="atlas"), approve=True)
+
+
+def test_atlas_actor_cannot_touch_personal_assets(conn):
+    owner = AssetRepository(conn)
+    owner.add(spec(), approve=True)
+    atlas = AssetRepository(conn, actor="atlas-selector")
+    with pytest.raises(ApprovalRequired):
+        atlas.remove("stock:XNAS:AAPL:USD")
+    with pytest.raises(ApprovalRequired):
+        atlas.add(spec(symbol="MSFT"), approve=True)  # personal group
+    with pytest.raises(ApprovalRequired):
+        atlas.set_identity("stock:XNAS:AAPL:USD", "stock", "x")
+    added = atlas.add(spec(symbol="NVDA", watch_group="atlas"), approve=True)
+    assert added.asset.watch_group == "atlas"
+    atlas.remove("stock:XNAS:NVDA:USD")
+    ev = conn.execute("SELECT actor, detail FROM asset_events WHERE asset_id='stock:XNAS:NVDA:USD'"
+                      " ORDER BY id").fetchall()
+    assert [tuple(r) for r in ev] == [("atlas-selector", "group=atlas"), ("atlas-selector", None)]
+
+
+def test_group_and_identity_fields_round_trip(repo):
+    a = repo.add(spec("crypto", "HLXYZ", "ANT", "USDC", instrument_type="pre_ipo_perp",
+                      underlying="Anthropic (private company)"), approve=True).asset
+    assert (a.watch_group, a.instrument_type, a.underlying) == ("personal", "pre_ipo_perp",
+                                                                 "Anthropic (private company)")
+    assert repo.add(spec(), approve=True).asset.instrument_type == "stock"
+    assert sorted(x.symbol for x in repo.list(group="personal")) == ["AAPL", "ANT"]
+    with pytest.raises(ValueError):
+        repo.add(spec(symbol="X", instrument_type="bond"), approve=True)
+    with pytest.raises(ValueError):
+        repo.add(spec(symbol="Y", watch_group="mine"), approve=True)
+
+
+def test_schema_group_triggers_backstop(conn):
+    for i in range(40):
+        conn.execute("INSERT INTO assets (asset_id, asset_class, venue, symbol, quote_currency, status, source,"
+                     " approved_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (f"crypto:VV:C{i:02d}:USD", "crypto", "VV", f"C{i:02d}", "USD", "active",
+                      "user", "t", "t", "t"))
+    with pytest.raises(sqlite3.IntegrityError, match="group_limit"):
+        conn.execute("INSERT INTO assets (asset_id, asset_class, venue, symbol, quote_currency, status, source,"
+                     " approved_at, created_at, updated_at) VALUES ('stock:XNAS:AAPL:USD','stock','XNAS','AAPL',"
+                     "'USD','active','user','t','t','t')")
+    conn.execute("INSERT INTO assets (asset_id, asset_class, venue, symbol, quote_currency, status, source,"
+                 " approved_at, created_at, updated_at, watch_group) VALUES ('stock:XNAS:AAPL:USD','stock','XNAS',"
+                 "'AAPL','USD','active','user','t','t','t','atlas')")
+    with pytest.raises(sqlite3.IntegrityError, match="group_limit"):
+        conn.execute("UPDATE assets SET watch_group='personal' WHERE asset_id='stock:XNAS:AAPL:USD'")

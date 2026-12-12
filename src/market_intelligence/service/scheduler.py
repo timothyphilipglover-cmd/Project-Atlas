@@ -18,10 +18,9 @@ from datetime import timedelta
 
 from ..alerts.engine import AlertConfig, evaluate as evaluate_alerts
 from ..clock import Clock, parse_utc, utc_iso
-from ..data.ingest import ingest
+from ..data.ingest import ingest, route_assets
 from ..evaluation.outcomes import resolve_due
 from ..forecasts.engine import AnalysisSettings, analyze
-from ..providers import get_provider
 from ..registry import AssetKey
 from . import health
 
@@ -39,6 +38,7 @@ class Service:
         self.notifier = notifier
         self.sleep = sleep
         self.reduce_check = reduce_check
+        self._providers: dict = {}  # provider instances reused across ticks (rate limits, caches)
         self._stop = threading.Event()
 
     # -- state ---------------------------------------------------------------
@@ -144,11 +144,29 @@ class Service:
         keys = self._watchlist("ingest")
         if not keys:
             return "no assets"
-        provider_name = self.config.providers.enabled[0]
-        provider = get_provider(provider_name)
-        rep = ingest(self.conn, provider, keys, self.clock,
-                     attempts=self.config.data.fetch_attempts, sleep=self.sleep)
-        return f"{rep.status}: {rep.inserted} inserted, {rep.rejected} rejected ({len(keys)} assets)"
+        groups, unrouted = route_assets(self.conn, keys, self.config.providers.enabled, self._providers)
+        parts, statuses = [], []
+        for provider, batch in groups:
+            rep = ingest(self.conn, provider, batch, self.clock,
+                         attempts=self.config.data.fetch_attempts, sleep=self.sleep)
+            statuses.append(rep.status)
+            parts.append(f"{provider.name} {rep.status}: {rep.inserted} inserted, {rep.rejected} rejected "
+                         f"({len(batch)} assets)")
+        if unrouted:
+            statuses.append("partial")
+            parts.append(f"no enabled provider for {len(unrouted)} asset(s): {', '.join(unrouted[:5])}")
+        overall = ("ok" if statuses and all(x == "ok" for x in statuses)
+                   else "failed" if all(x == "failed" for x in statuses) else "partial")
+        self._job_quotes(now)
+        return f"{overall}: " + "; ".join(parts)
+
+    def _job_quotes(self, now) -> None:
+        """Refresh live reference quotes (one metadata call per dex in use); never fatal."""
+        try:
+            from ..data.quotes import refresh_quotes
+            refresh_quotes(self.conn, self.config.providers.enabled, self._providers, now)
+        except Exception as exc:  # optional: daily bars remain the research input
+            log.warning("quote refresh failed: %s", exc)
 
     def _job_outcomes(self, now) -> str:
         rep = resolve_due(self.conn, now)
