@@ -1,0 +1,209 @@
+"""Configuration loading and strict validation.
+
+Unknown keys, wrong types and secret-shaped keys are hard errors so that typos
+cannot silently fall back to defaults and credentials cannot land in a file
+that might be committed. Secrets belong in the macOS Keychain.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .errors import ConfigError
+
+HARD_MAX_ASSETS = 50
+KNOWN_PROVIDERS = ("fixture",)  # real providers are added once access is verified
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+SECRET_KEY = re.compile(
+    r"(api[_-]?key|secret|token|password|passphrase|private[_-]?key|credential)", re.I
+)
+
+
+@dataclass(frozen=True)
+class AppSection:
+    environment: str = "research"
+    research_only: bool = True
+
+
+@dataclass(frozen=True)
+class DataSection:
+    dir: str = ""
+
+
+@dataclass(frozen=True)
+class WatchlistSection:
+    max_assets: int = HARD_MAX_ASSETS
+
+
+@dataclass(frozen=True)
+class AnalysisSection:
+    horizon_min_days: int = 1
+    horizon_max_days: int = 5
+    neutral_return_band: float = 0.0
+
+
+@dataclass(frozen=True)
+class LoggingSection:
+    level: str = "INFO"
+    json: bool = False
+    redact: bool = True
+
+
+@dataclass(frozen=True)
+class ProvidersSection:
+    enabled: tuple[str, ...] = ("fixture",)
+
+
+@dataclass(frozen=True)
+class AlertsSection:
+    enabled: bool = False
+
+
+SECTIONS: dict[str, type] = {
+    "app": AppSection,
+    "data": DataSection,
+    "watchlist": WatchlistSection,
+    "analysis": AnalysisSection,
+    "logging": LoggingSection,
+    "providers": ProvidersSection,
+    "alerts": AlertsSection,
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    app: AppSection = AppSection()
+    data: DataSection = DataSection()
+    watchlist: WatchlistSection = WatchlistSection()
+    analysis: AnalysisSection = AnalysisSection()
+    logging: LoggingSection = LoggingSection()
+    providers: ProvidersSection = ProvidersSection()
+    alerts: AlertsSection = AlertsSection()
+    source: Path | None = None
+
+    @classmethod
+    def defaults(cls) -> "Config":
+        return cls()
+
+    @classmethod
+    def discover(cls, explicit: str | Path | None = None) -> "Config":
+        """--config > $MI_CONFIG > ./config/config.toml > built-in defaults."""
+        if explicit:
+            return cls.load(Path(explicit))
+        env = os.environ.get("MI_CONFIG")
+        if env:
+            return cls.load(Path(env))
+        local = Path.cwd() / "config" / "config.toml"
+        if local.is_file():
+            return cls.load(local)
+        return cls.defaults()
+
+    @classmethod
+    def load(cls, path: Path | str) -> "Config":
+        path = Path(path)
+        try:
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise ConfigError(str(path), "file not found") from None
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(str(path), f"invalid TOML: {exc}") from None
+        return cls.from_dict(raw, source=path)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], source: Path | None = None) -> "Config":
+        _reject_secrets(raw, "")
+        sections: dict[str, Any] = {}
+        for name, value in raw.items():
+            if name not in SECTIONS:
+                raise ConfigError(name, f"unknown section (allowed: {', '.join(SECTIONS)})")
+            if not isinstance(value, dict):
+                raise ConfigError(name, "must be a table")
+            sections[name] = _build_section(name, SECTIONS[name], value)
+        cfg = cls(**sections, source=source)
+        _validate(cfg)
+        return cfg
+
+
+def _reject_secrets(node: Any, prefix: str) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            dotted = f"{prefix}.{key}" if prefix else key
+            if SECRET_KEY.search(key):
+                raise ConfigError(
+                    dotted,
+                    "secret-like keys are not allowed in config files; "
+                    "store credentials in the macOS Keychain",
+                )
+            _reject_secrets(value, dotted)
+
+
+def _build_section(name: str, section_cls: type, values: dict[str, Any]):
+    defaults = section_cls()
+    kwargs = {}
+    for key, value in values.items():
+        field = f"{name}.{key}"
+        if not hasattr(defaults, key):
+            raise ConfigError(field, "unknown key")
+        expected = getattr(defaults, key)
+        kwargs[key] = _coerce(field, value, expected)
+    return section_cls(**kwargs)
+
+
+def _coerce(field: str, value: Any, expected: Any) -> Any:
+    # bool is a subclass of int in Python, so check it explicitly first.
+    if isinstance(expected, bool):
+        if not isinstance(value, bool):
+            raise ConfigError(field, "must be true or false")
+        return value
+    if isinstance(expected, int):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(field, "must be an integer")
+        return value
+    if isinstance(expected, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(field, "must be a number")
+        return float(value)
+    if isinstance(expected, str):
+        if not isinstance(value, str):
+            raise ConfigError(field, "must be a string")
+        return value
+    if isinstance(expected, tuple):
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError(field, "must be a list of strings")
+        return tuple(value)
+    raise ConfigError(field, "unsupported type")  # pragma: no cover
+
+
+def _validate(cfg: Config) -> None:
+    if cfg.app.environment != "research":
+        raise ConfigError("app.environment", 'only "research" is supported')
+    if cfg.app.research_only is not True:
+        raise ConfigError("app.research_only", "must be true; this application has no execution path")
+    if not 1 <= cfg.watchlist.max_assets <= HARD_MAX_ASSETS:
+        raise ConfigError(
+            "watchlist.max_assets", f"must be between 1 and {HARD_MAX_ASSETS} (hard cap)"
+        )
+    a = cfg.analysis
+    if not 1 <= a.horizon_max_days <= 5:
+        raise ConfigError("analysis.horizon_max_days", "must be between 1 and 5")
+    if not 1 <= a.horizon_min_days <= a.horizon_max_days:
+        raise ConfigError("analysis.horizon_min_days", "must be between 1 and horizon_max_days")
+    if not 0.0 <= a.neutral_return_band < 0.1:
+        raise ConfigError("analysis.neutral_return_band", "must be >= 0 and < 0.1")
+    if cfg.logging.level.upper() not in LOG_LEVELS:
+        raise ConfigError("logging.level", f"must be one of {', '.join(LOG_LEVELS)}")
+    unknown = [p for p in cfg.providers.enabled if p not in KNOWN_PROVIDERS]
+    if unknown:
+        raise ConfigError(
+            "providers.enabled",
+            f"unknown or unverified provider(s) {unknown}; available: {list(KNOWN_PROVIDERS)}",
+        )
+    if cfg.alerts.enabled:
+        raise ConfigError(
+            "alerts.enabled", "alerts stay disabled until research gates are validated"
+        )

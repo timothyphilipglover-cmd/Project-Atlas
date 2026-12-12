@@ -1,0 +1,40 @@
+# Market Intelligence configuration (research and simulation only).
+# Copy to config/config.toml and edit. Never place secrets in this file:
+# provider credentials, if ever needed, belong in the macOS Keychain.
+# Values marked "hard" are validated and exist to make the project's
+# research-only boundary explicit rather than implicit.
+
+[app]
+# Only "research" is accepted. Anything else fails validation.
+environment = "research"
+# Must be true. The application has no execution path.
+research_only = true
+
+[data]
+# Empty means ~/Library/Application Support/MarketIntelligence.
+# MI_DATA_DIR overrides this at runtime.
+dir = ""
+
+[watchlist]
+# Combined stocks + crypto. The hard cap is 50 and cannot be raised.
+max_assets = 50
+
+[analysis]
+# Stocks: completed exchange sessions. Crypto: elapsed 24-hour periods.
+horizon_min_days = 1
+horizon_max_days = 5
+# Signed return inside +/- band is a neutral outcome, reported separately.
+neutral_return_band = 0.0
+
+[logging]
+level = "INFO"
+json = false
+redact = true
+
+[providers]
+# Fixture adapter only until provider access is verified.
+enabled = ["fixture"]
+
+[alerts]
+# Validation gates are not met yet, so alerts stay off.
+enabled = false

@@ -1,0 +1,115 @@
+# PROJECT_STATE — Market Intelligence
+
+_Last updated: 2026-12-12 · Milestone 1 (Prompt 01: Foundation) complete · uncommitted_
+
+## Requirements in scope (spec §02–§05, §21–§23)
+- Research/paper only; no execution pathways of any kind.
+- Combined watchlist of ≤ 50 stocks + crypto; explicit user approval for every addition;
+  never auto-add; search/inspect/remove.
+- Stable asset identifiers (class, venue, symbol, quote currency, provider mapping).
+- Validated config, local data dir, logging with redaction, SQLite with migrations and
+  uniqueness constraints, offline fixtures, secrets out of git.
+
+## Environment (verified 2026-12-12)
+| Item | Observed |
+|---|---|
+| Machine | MacBook Pro `Mac16,1`, **Apple M4** (4P + 6E cores) |
+| Memory | 16 GB total; `memory_pressure` reported 70% free at setup |
+| macOS | 27.2.1 (build 26B131), arm64 |
+| Python | `.venv`: 3.12.16 + pytest 8.4.2; system `python3` is 3.9.6 (unsupported) |
+| SQLite | 3.54.0 |
+
+**Limitation:** the spec targets an **M4 Pro**; this machine is a base **M4** with the same
+16 GB. Resource budgets (spec §18) must be measured on this machine, not assumed.
+
+## Decisions
+1. **Stack:** Python 3.12 stdlib-only runtime (`sqlite3`, `tomllib`, `argparse`, `logging`),
+   pytest for dev. Reuses the prior session's scaffold. No Docker, no server yet. UI is a
+   CLI for now; a lightweight macOS UI comes in a later milestone.
+2. **Storage:** SQLite at `~/Library/Application Support/MarketIntelligence/market_intelligence.db`
+   (override: `--data-dir` > `$MI_DATA_DIR` > `[data].dir`). WAL, foreign keys on, dir `0700`.
+3. **Identifiers:** `asset_class:VENUE:SYMBOL:QUOTE`, upper-cased (`stock:XNAS:AAPL:USD`,
+   `crypto:BINANCE:BTC:USDT`). Stocks: ISO-4217 quotes, symbols `^[A-Z0-9][A-Z0-9.\-]{0,9}$`.
+   Crypto: quotes 3–5 chars (USDT/USDC), symbols `^[A-Z0-9]{2,12}$`. Venue/quote differences
+   create distinct assets. Identifier columns are immutable (trigger).
+4. **Provider mapping:** `asset_provider_symbols(asset_id, provider, provider_symbol)`,
+   unique per provider. Populated for the `fixture` provider now.
+5. **Cap:** configured `max_assets` (1–50) is checked in the repository inside
+   `BEGIN IMMEDIATE`; SQL triggers enforce the hard 50 on insert and reactivation.
+   Batch adds (`fixtures load`) are all-or-nothing.
+6. **Approval:** the repository requires `approve is True`; CLI requires `--approve` for
+   `asset add` and `fixtures load`, otherwise it previews and exits 3.
+7. **Removal** is a soft delete; re-adding reactivates the same id. `asset_events` is an
+   append-only audit log (triggers block UPDATE/DELETE).
+8. **Migrations:** ordered `NNNN_name.sql` in the package, SHA-256 recorded; edited or
+   unknown applied migrations are errors. Each runs in its own transaction.
+9. **Config hard rules:** `research_only` must be true, `environment="research"`, unknown
+   keys/sections rejected, secret-like keys rejected, only `fixture` provider accepted,
+   `alerts.enabled=true` rejected until research gates are validated (spec §11).
+10. **Run without install:** `bin/mi` sets `PYTHONPATH=src` and uses `.venv/bin/python`.
+
+## Completed (Milestone 1)
+- Package skeleton `src/market_intelligence/` with config, paths, logging (UTC, rotating,
+  redacted, optional JSON), db (connection, migration runner, `0001_foundation`,
+  `0002_asset_events`), registry (symbols, repository), fixtures (11 demo assets: 6 stocks
+  across XNAS/XNYS/XETR/XTKS, 5 crypto across COINBASE/BINANCE/KRAKEN), CLI.
+- CLI: `doctor`, `config validate`, `db migrate|status`, `asset list|show|add|remove`,
+  `fixtures load`; `--json` output; distinct exit codes.
+- README.md, CLAUDE.md, this file, `bin/mi` launcher. `pyproject.toml`: removed the
+  `force-include` of migrations, since they sit inside the package directory. Not verified by a build; see Known issues.
+- Data dir: created `0700`. Existing directories keep their permissions. Unwritable dir → exit 10.
+
+## Tests
+Command: `.venv/bin/python -m pytest`
+
+Observed output (2026-12-12):
+```
+........................................................................ [ 75%]
+........................                                                 [100%]
+96 passed in 0.19s
+```
+Per file: `test_cli.py` 11 passed · `test_config.py` 24 passed · `test_logging.py` 6 passed ·
+`test_migrations.py` 11 passed · `test_repository.py` 44 passed.
+Focused subset `-k "persistence or migration or duplicate or invalid or limit or reactivat"`:
+`53 passed, 43 deselected in 0.09s`.
+
+Coverage of the required areas: persistence across reconnect; migrations (order,
+idempotence, checksum tamper, rollback of a failed migration, unknown applied version,
+status); duplicates (case-insensitive, same symbol different venue/quote is distinct,
+provider-symbol clash); invalid symbols (15 cases incl. `AAPL;DROP`, blanks, bad quotes);
+limits (50 ok / 51st fails, combined classes, removed rows don't count, reactivation
+blocked at cap, configured lower cap, batch all-or-nothing, SQL trigger backstop).
+
+Mutation check: disabling the approval guard failed 5 tests; bypassing the repository cap
+count failed 8 tests. Both regressions are detected.
+
+CLI smoke (`bin/mi --data-dir /tmp/mi-smoke …`): add without `--approve` → exit 3;
+fixtures load → 11 added, repeated → 11 unchanged; duplicate → exit 6; `AAPL;DROP` →
+exit 7; remove → soft-deleted and shown with `--all`; data dir mode `drwx------`.
+`git add --dry-run .` lists no `.db`, `.venv`, cache or log files.
+
+## Known issues / limitations
+- No real data provider yet: fixture identifiers only, **no prices**. No search against a
+  provider catalogue (only adding by explicit identifier) and no asset suggestions yet.
+- Legend access, interfaces and terms are **unverified** (Prompt 02).
+- Wheel/editable install (`uv pip install -e .`) has **not** been built or tested. It would
+  download `hatchling`. Use `bin/mi`.
+- Config secret-key filter matches substrings (`token`, `secret`, …), so a future key such as
+  `max_tokens` (Claude cost cap, spec §17) would be rejected. Narrow the pattern when adding one.
+- Venue codes are format-checked only, not checked against a MIC list.
+- Resource use not yet measured (nothing long-running exists). Tests run in about 0.2 s.
+- Nothing committed to git yet (repo has no commits).
+
+## Unresolved dependencies
+- Legend: identity, permitted API/export, coverage, freshness, rate limits, storage terms.
+- Secondary free data provider (only if needed and permitted).
+- Exchange calendars source; forecast endpoint conventions; minimum evaluation samples.
+- OpenBB / GS Quant / TradingAgents evaluation (deferred, spec §17).
+- Keychain integration (needed only once a credentialed provider exists).
+
+## Next milestone
+**Prompt 02 — Data providers and ingestion:** verify Legend access (or ship an inactive
+adapter + manual import), interchangeable adapters (historical, latest, metadata),
+deterministic fixture/replay adapter with synthetic OHLCV, UTC/observation/ingestion
+timestamps, calendars, freshness states, validation, atomic persistence, and a data
+inspection command.

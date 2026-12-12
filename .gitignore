@@ -1,0 +1,21 @@
+# Local data, databases, logs and backups never belong in git.
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+logs/
+backups/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Local configuration may grow secrets; only the example is tracked.
+config/config.toml
+config/*.local.toml
+.env
+.env.*
+!.env.example

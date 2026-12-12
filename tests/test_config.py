@@ -1,0 +1,80 @@
+from pathlib import Path
+
+import pytest
+
+from market_intelligence.config import Config
+from market_intelligence.errors import ConfigError
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config" / "config.example.toml"
+
+
+def write(tmp_path, text):
+    p = tmp_path / "config.toml"
+    p.write_text(text)
+    return p
+
+
+def test_defaults_are_research_only_with_cap_50():
+    cfg = Config.defaults()
+    assert cfg.app.research_only is True
+    assert cfg.app.environment == "research"
+    assert cfg.watchlist.max_assets == 50
+    assert cfg.alerts.enabled is False
+    assert cfg.providers.enabled == ("fixture",)
+
+
+def test_example_config_is_valid():
+    cfg = Config.load(EXAMPLE)
+    assert cfg.watchlist.max_assets == 50
+
+
+def test_valid_file_round_trips_values(tmp_path):
+    p = write(tmp_path, '[watchlist]\nmax_assets = 20\n[logging]\nlevel = "DEBUG"\njson = true\n')
+    cfg = Config.load(p)
+    assert cfg.watchlist.max_assets == 20
+    assert cfg.logging.level == "DEBUG"
+    assert cfg.logging.json is True
+    assert cfg.source == p
+
+
+@pytest.mark.parametrize(
+    "text, field",
+    [
+        ("[watchlist]\nmax_assets = 51\n", "watchlist.max_assets"),
+        ("[watchlist]\nmax_assets = 0\n", "watchlist.max_assets"),
+        ('[watchlist]\nmax_assets = "50"\n', "watchlist.max_assets"),
+        ("[watchlist]\nmax_assets = true\n", "watchlist.max_assets"),
+        ("[app]\nresearch_only = false\n", "app.research_only"),
+        ('[app]\nenvironment = "live"\n', "app.environment"),
+        ("[analysis]\nhorizon_max_days = 0\n", "analysis.horizon_max_days"),
+        ("[analysis]\nhorizon_min_days = 4\nhorizon_max_days = 2\n", "analysis.horizon_min_days"),
+        ("[analysis]\nneutral_return_band = -0.1\n", "analysis.neutral_return_band"),
+        ('[logging]\nlevel = "LOUD"\n', "logging.level"),
+        ('[providers]\nenabled = ["legend"]\n', "providers.enabled"),
+        ("[alerts]\nenabled = true\n", "alerts.enabled"),
+        ("[watchlist]\nmax_asets = 10\n", "watchlist.max_asets"),
+        ("[execution]\nbroker = 1\n", "execution"),
+    ],
+)
+def test_invalid_values_rejected_with_field_name(tmp_path, text, field):
+    with pytest.raises(ConfigError) as exc:
+        Config.load(write(tmp_path, text))
+    assert exc.value.field == field
+    assert field in str(exc.value)
+
+
+@pytest.mark.parametrize("key", ["api_key", "secret", "auth_token", "password", "private_key"])
+def test_config_rejects_secret_keys(tmp_path, key):
+    with pytest.raises(ConfigError) as exc:
+        Config.load(write(tmp_path, f'[providers]\n{key} = "abc"\n'))
+    assert "Keychain" in str(exc.value)
+
+
+def test_malformed_toml_is_config_error(tmp_path):
+    with pytest.raises(ConfigError):
+        Config.load(write(tmp_path, "[watchlist\nmax_assets = 5"))
+
+
+def test_missing_file_is_config_error(tmp_path):
+    with pytest.raises(ConfigError):
+        Config.load(tmp_path / "nope.toml")

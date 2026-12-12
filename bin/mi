@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the Market Intelligence CLI from a checkout without installing it.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec "$ROOT/.venv/bin/python" -m market_intelligence "$@"

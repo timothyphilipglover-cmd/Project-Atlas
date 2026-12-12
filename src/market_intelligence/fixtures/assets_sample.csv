@@ -1,0 +1,15 @@
+# Fixture watchlist for offline development. Identifiers only; contains no prices.
+# Real tickers are used so identifiers are realistic, but these rows are demo data
+# (source=fixture) and are not a recommendation. Loading requires --approve.
+asset_class,venue,symbol,quote_currency,name,fixture_symbol
+stock,XNAS,AAPL,USD,Apple Inc.,AAPL.XNAS
+stock,XNAS,MSFT,USD,Microsoft Corp.,MSFT.XNAS
+stock,XNAS,NVDA,USD,NVIDIA Corp.,NVDA.XNAS
+stock,XNYS,BRK.B,USD,Berkshire Hathaway Inc. Class B,BRK.B.XNYS
+stock,XETR,SAP,EUR,SAP SE,SAP.XETR
+stock,XTKS,7203,JPY,Toyota Motor Corp.,7203.XTKS
+crypto,COINBASE,BTC,USD,Bitcoin,BTC-USD.COINBASE
+crypto,COINBASE,ETH,USD,Ether,ETH-USD.COINBASE
+crypto,BINANCE,BTC,USDT,Bitcoin,BTC-USDT.BINANCE
+crypto,BINANCE,ETH,USDT,Ether,ETH-USDT.BINANCE
+crypto,KRAKEN,SOL,USD,Solana,SOL-USD.KRAKEN

@@ -1,0 +1,29 @@
+[project]
+name = "market-intelligence"
+version = "0.1.0"
+description = "Local, research-only market intelligence and simulated evaluation for macOS"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Market Intelligence project" }]
+# Runtime dependencies: none. Stdlib only (sqlite3, tomllib, argparse, logging, csv).
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3,<9"]
+
+[project.scripts]
+mi = "market_intelligence.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# SQL migrations and CSV fixtures live inside the package directory and ship with it.
+packages = ["src/market_intelligence"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["src"]
