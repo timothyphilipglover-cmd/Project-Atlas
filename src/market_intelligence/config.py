@@ -74,6 +74,22 @@ class ProvidersSection:
 @dataclass(frozen=True)
 class AlertsSection:
     enabled: bool = False
+    cooldown_minutes: int = 240
+    quiet_start: str = "22:00"
+    quiet_end: str = "07:00"
+    notify_hold: bool = False
+
+
+@dataclass(frozen=True)
+class ServiceSection:
+    ingest_interval_minutes: int = 15
+    analysis_interval_minutes: int = 60
+    outcomes_interval_minutes: int = 30
+    alerts_interval_minutes: int = 15
+    tick_seconds: int = 300
+    assets_per_tick: int = 10
+    reduce_on_battery: bool = True
+    reduce_on_memory_pressure: bool = True
 
 
 @dataclass(frozen=True)
@@ -102,6 +118,7 @@ SECTIONS: dict[str, type] = {
     "logging": LoggingSection,
     "providers": ProvidersSection,
     "alerts": AlertsSection,
+    "service": ServiceSection,
     "research": ResearchSection,
     "ai": AISection,
 }
@@ -116,6 +133,7 @@ class Config:
     logging: LoggingSection = LoggingSection()
     providers: ProvidersSection = ProvidersSection()
     alerts: AlertsSection = AlertsSection()
+    service: ServiceSection = ServiceSection()
     research: ResearchSection = ResearchSection()
     ai: AISection = AISection()
     source: Path | None = None
@@ -267,6 +285,22 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("ai.claude_task_budget_usd", "enabling Claude requires a positive task budget")
     if a.claude_enabled:
         raise ConfigError("ai.claude_enabled", "Claude is disabled in this build: no credentials are configured")
+    al = cfg.alerts
+    _clock_time = __import__("re").compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+    for field in ("quiet_start", "quiet_end"):
+        if not _clock_time.match(getattr(al, field)):
+            raise ConfigError(f"alerts.{field}", "must be HH:MM (24h)")
+    if not 0 <= al.cooldown_minutes <= 1440:
+        raise ConfigError("alerts.cooldown_minutes", "must be between 0 and 1440")
+    sv = cfg.service
+    for field in ("ingest_interval_minutes", "analysis_interval_minutes", "outcomes_interval_minutes",
+                  "alerts_interval_minutes"):
+        if not 1 <= getattr(sv, field) <= 1440:
+            raise ConfigError(f"service.{field}", "must be between 1 and 1440 minutes")
+    if not 10 <= sv.tick_seconds <= 3600:
+        raise ConfigError("service.tick_seconds", "must be between 10 and 3600")
+    if not 1 <= sv.assets_per_tick <= 50:
+        raise ConfigError("service.assets_per_tick", "must be between 1 and 50 (bounded work)")
     if cfg.alerts.enabled:
         raise ConfigError(
             "alerts.enabled", "alerts stay disabled until research gates are validated"

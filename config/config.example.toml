@@ -48,8 +48,24 @@ redact = true
 enabled = ["fixture"]
 
 [alerts]
-# Validation gates are not met yet, so alerts stay off.
+# Strong-state alerts stay off until validated gates exist and you opt in.
 enabled = false
+cooldown_minutes = 240
+quiet_start = "22:00"
+quiet_end = "07:00"
+# HOLD is dashboard-only by default.
+notify_hold = false
+
+[service]
+# Background intervals are minimums; the scheduler collapses missed ticks.
+ingest_interval_minutes = 15
+analysis_interval_minutes = 60
+outcomes_interval_minutes = 30
+alerts_interval_minutes = 15
+tick_seconds = 300
+assets_per_tick = 10
+reduce_on_battery = true
+reduce_on_memory_pressure = true
 
 [research]
 # Independent evidence modules. news_event reports "unavailable" until a permitted

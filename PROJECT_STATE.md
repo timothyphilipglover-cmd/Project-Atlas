@@ -227,3 +227,30 @@ inspection command.
 - Tests cover: schema validation, injection flagging (inert), malformed/timeout/unreachable AI,
   queue and budget bounds, trader validation and selection-bias warnings, offline operation.
   Full suite: `..                                                                       [100%]`.
+
+---
+
+## Milestone 6 — Background service and alerts (Prompt 06) ✅
+- `service/scheduler.py`: bounded per-job intervals, missed ticks collapse into one catch-up run,
+  exponential backoff (capped 120 min) on failures, per-job checkpoints in `service_state`,
+  transactional job writes, pause/resume/stop, first tick after wake resumes safely. Never
+  claims to run while asleep/powered off. `service/health.py`: single-instance flock
+  (`AlreadyRunning`), RSS/load/battery/memory-pressure probes, provider status, queue lengths,
+  request counts, last-success timestamps, reduced workload on low battery/critical memory.
+- `service/launchagent.py`: opt-in LaunchAgent (`--approve` required), plist written to
+  `~/Library/LaunchAgents/com.marketintelligence.agent.plist`, `launchctl bootstrap/bootout`,
+  clean uninstall. Actual launch-at-login behaviour **not executed in tests** (dry-run only) —
+  recorded as unverified on this machine.
+- `alerts/engine.py`: alerts only for validated STRONG states and invalidations; NO_ACTION
+  never alerts; HOLD dashboard-only unless `notify_hold`; opt-in; stable event ids; state
+  transitions + cooldown; quiet hours; permission failures recorded not fatal; every message
+  labelled "Research / simulation only" and synthetic data flagged; test notification is
+  visibly labelled TEST; original forecast untouched by invalidation alerts.
+- Migration `0007_service`; CLI `mi service run|once|status|pause|resume|install|uninstall`,
+  `mi alerts evaluate|test|list`.
+- Tests: duplicate starts, crashed/interrupted tick recorded, backoff then recovery, missed
+  intervals collapse, pause, bounded work, alert dedupe/cooldown/quiet hours/permission
+  denial/NO_ACTION/HOLD, invalidation once, plist contents and opt-in, health snapshot.
+  Full suite: see `pytest` output in Milestone 8.
+- Deferred: Telegram (explicitly not implemented), real notification delivery test on the
+  target Mac (requires a logged-in GUI session and user permission).

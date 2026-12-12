@@ -1,0 +1,337 @@
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from market_intelligence.alerts.engine import (AlertConfig, MacNotifier, NotificationPermission,
+                                               evaluate, in_quiet_hours, send_test)
+from market_intelligence.clock import FixedClock
+from market_intelligence.config import Config
+from market_intelligence.data.ingest import ingest
+from market_intelligence.errors import ApprovalRequired
+from market_intelligence.forecasts.store import insert_forecast
+from market_intelligence.providers import FixtureProvider
+from market_intelligence.registry import AssetKey, AssetSpec
+from market_intelligence.service import health, launchagent
+from market_intelligence.service.health import AlreadyRunning, ServiceLock
+from market_intelligence.service.scheduler import Service
+
+NOW = datetime(2025, 6, 30, 23, 0, tzinfo=timezone.utc)
+AAPL = AssetKey.parse("stock", "XNAS", "AAPL", "USD")
+
+
+class Clock:
+    """Advanceable clock for scheduler tests."""
+
+    def __init__(self, at):
+        self.at = at
+
+    def now(self):
+        return self.at
+
+    def advance(self, **kw):
+        self.at = self.at + timedelta(**kw)
+
+
+class FakeNotifier:
+    def __init__(self, fail=False):
+        self.sent = []
+        self.fail = fail
+
+    def send(self, title, body):
+        if self.fail:
+            raise NotificationPermission("denied in System Settings")
+        self.sent.append((title, body))
+
+
+@pytest.fixture
+def seeded(repo, conn):
+    repo.add(AssetSpec("stock", "XNAS", "AAPL", "USD"), approve=True)
+    ingest(conn, FixtureProvider(), [AAPL], FixedClock(NOW))
+    return conn
+
+
+def service(conn, clock, notifier=None, config=None, reduce=lambda c: (False, "")):
+    return Service(conn, config or Config.defaults(), clock, notifier=notifier or FakeNotifier(),
+                   sleep=lambda s: None, reduce_check=reduce)
+
+
+def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of="2025-06-30T23:00:00+00:00"):
+    f = conn.execute("SELECT * FROM observations WHERE asset_id=? ORDER BY session_date DESC LIMIT 1",
+                     (AAPL.asset_id,)).fetchone()
+    rec = {
+        "asset_id": AAPL.asset_id, "asset_class": "stock", "horizon": horizon, "horizon_unit": "session",
+        "created_at": as_of, "as_of": as_of, "reference_obs_id": f["id"],
+        "reference_session": f["session_date"], "reference_price": f["close"], "reference_source": "fixture",
+        "endpoint_session": "2025-07-05", "evaluation_deadline": "2025-07-08T20:00:00+00:00",
+        "convention_version": "conv-v1", "neutral_band": 0.0, "model_id": "test", "model_version": "1",
+        "model_role": "active", "feature_version": "f", "predicted_direction": "up",
+        "probability_up": 0.7, "probability_status": "calibrated", "research_state": state,
+        "state_reason": "validated gate", "features_json": {}, "evidence_json": ["trend +"],
+        "counter_evidence_json": [], "regime_json": {}, "data_quality_json": {"freshness": "current"},
+        "invalidation_json": [], "provenance_json": {}, "is_synthetic": 1,
+    }
+    if forecast_id:
+        rec["forecast_id"] = forecast_id
+    from market_intelligence.forecasts.store import forecast_id as make_id
+
+    rec.setdefault("forecast_id", make_id(AAPL.asset_id, horizon, as_of, "test", "1"))
+    if state == "STRONG_SELL":
+        rec["strong_sell_kind"] = "bearish_view"
+        rec["predicted_direction"] = "down"
+        rec["probability_up"] = 0.3
+    insert_forecast(conn, rec)
+    return rec["forecast_id"]
+
+
+# --- lock and scheduling -------------------------------------------------------
+
+def test_single_instance_lock(tmp_path):
+    a = ServiceLock(tmp_path / "s.lock").acquire()
+    with pytest.raises(AlreadyRunning):
+        ServiceLock(tmp_path / "s.lock").acquire()
+    a.release()
+    b = ServiceLock(tmp_path / "s.lock").acquire()
+    b.release()
+
+
+def test_tick_runs_jobs_and_persists_state(seeded):
+    clock = Clock(NOW)
+    svc = service(seeded, clock)
+    out = svc.run_once()
+    assert out["status"] == "ok"
+    assert set(out["actions"]) == {"ingest", "outcomes", "analysis", "alerts"}
+    state = {r[0]: r[1] for r in seeded.execute("SELECT key, value FROM service_state")}
+    assert state["last_ingest"] and state["last_analysis"]
+    run = seeded.execute("SELECT status, actions_json FROM service_runs").fetchone()
+    assert run["status"] == "ok" and "ingest" in json.loads(run["actions_json"])
+
+
+def test_intervals_respected_and_missed_ticks_collapse(seeded):
+    clock = Clock(NOW)
+    svc = service(seeded, clock)
+    svc.run_once()
+    clock.advance(minutes=1)
+    second = svc.run_once()
+    assert second["actions"] == {}  # nothing due one minute later
+    clock.advance(days=3)  # slept / offline: one catch-up run, no backlog
+    third = svc.run_once()
+    assert set(third["actions"]) >= {"ingest", "analysis"}
+    clock.advance(seconds=10)
+    assert svc.run_once()["actions"] == {}
+
+
+def test_pause_blocks_jobs(seeded):
+    svc = service(seeded, Clock(NOW))
+    svc.pause()
+    assert svc.run_once() == {"status": "paused"}
+    svc.resume()
+    assert svc.run_once()["status"] == "ok"
+
+
+def test_failure_backoff_then_recovery(seeded, monkeypatch):
+    import market_intelligence.service.scheduler as sched
+
+    clock = Clock(NOW)
+    svc = service(seeded, clock)
+    real_ingest = sched.ingest
+
+    def boom(*a, **k):
+        raise ConnectionError("network down")
+
+    monkeypatch.setattr(sched, "ingest", boom)
+    out = svc.run_once()
+    assert out["actions"]["ingest"].startswith("error: ConnectionError")
+    assert seeded.execute("SELECT value FROM service_state WHERE key='failures_ingest'").fetchone()[0] == "1"
+    # within backoff window: ingest not attempted again
+    clock.advance(minutes=5)
+    assert "ingest" not in svc.run_once()["actions"]
+    # after backoff (15 * 2^1 = 30 min): retried, then recovers
+    monkeypatch.setattr(sched, "ingest", real_ingest)
+    clock.advance(minutes=30)
+    out = svc.run_once()
+    assert out["actions"]["ingest"].startswith("ok")
+    assert seeded.execute("SELECT value FROM service_state WHERE key='failures_ingest'").fetchone()[0] == "0"
+
+
+def test_interrupted_tick_is_recorded(seeded, monkeypatch):
+    import market_intelligence.service.scheduler as sched
+
+    svc = service(seeded, Clock(NOW))
+
+    def interrupt(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sched, "ingest", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        svc.run_once()
+    row = seeded.execute("SELECT status, finished_at FROM service_runs").fetchone()
+    assert row["status"] == "interrupted" and row["finished_at"]
+
+
+def test_reduced_workload_skips_analysis(seeded):
+    svc = service(seeded, Clock(NOW), reduce=lambda c: (True, "battery 12%"))
+    out = svc.run_once()
+    assert "skipped: reduced workload" in out["actions"]["analysis"]
+    assert out["reduced"] is True
+
+
+def test_watchlist_work_is_bounded(seeded):
+    cfg = Config.defaults()
+    svc = Service(seeded, cfg, Clock(NOW), notifier=FakeNotifier(), sleep=lambda s: None,
+                  reduce_check=lambda c: (False, ""))
+    assert len(svc._watchlist()) <= cfg.service.assets_per_tick
+
+
+# --- alerts -------------------------------------------------------------------
+
+def test_alerts_disabled_by_default(seeded):
+    notifier = FakeNotifier()
+    out = evaluate(seeded, AlertConfig(enabled=False), notifier, NOW)
+    assert out["disabled"] == 1 and notifier.sent == []
+    assert seeded.execute("SELECT count(*) FROM alerts").fetchone()[0] == 0
+
+
+def test_strong_state_alerts_once_and_deduplicates(seeded):
+    strong_forecast(seeded)
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
+    out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert out["queued"] == 1 and len(notifier.sent) == 1
+    title, body = notifier.sent[0]
+    assert "STRONG_BUY" in title and "Research / simulation only" in body
+    assert "SYNTHETIC" in body
+    again = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert again["queued"] == 0 and again["suppressed"] >= 1
+
+
+def test_cooldown_suppresses_repeats(seeded):
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, cooldown_minutes=240, quiet_start="00:00", quiet_end="00:01")
+    t = NOW.replace(hour=12)
+    strong_forecast(seeded, horizon=3, as_of=(t - timedelta(minutes=10)).isoformat())
+    assert evaluate(seeded, cfg, notifier, t)["queued"] == 1
+    # Same state, newer forecast, inside the cooldown: deduplicated, no new row.
+    strong_forecast(seeded, horizon=3, as_of=(t + timedelta(minutes=5)).isoformat())
+    out = evaluate(seeded, cfg, notifier, t + timedelta(minutes=5))
+    assert out["queued"] == 0 and out["suppressed"] >= 1
+    assert seeded.execute("SELECT count(*) FROM alerts").fetchone()[0] == 1
+    # After the cooldown, a still-strong state may alert again.
+    out2 = evaluate(seeded, cfg, notifier, t + timedelta(minutes=241))
+    assert out2["queued"] == 1
+
+
+def test_no_action_and_hold_never_alert(seeded):
+    strong_forecast(seeded, state="NO_ACTION")
+    strong_forecast(seeded, state="HOLD", horizon=3)
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, notify_hold=False, quiet_start="00:00", quiet_end="00:01")
+    out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert out["queued"] == 0 and notifier.sent == []
+
+
+def test_quiet_hours_suppress_delivery(seeded):
+    strong_forecast(seeded)
+    notifier = FakeNotifier()
+    now = datetime.now(timezone.utc)
+    local = now.astimezone()
+    start = local.strftime("%H:%M")
+    end = ((local + timedelta(hours=2)).strftime("%H:%M"))
+    cfg = AlertConfig(enabled=True, quiet_start=start, quiet_end=end)
+    out = evaluate(seeded, cfg, notifier, now)
+    assert out["queued"] == 1 and notifier.sent == []  # recorded, not delivered
+    row = seeded.execute("SELECT delivered, suppressed FROM alerts").fetchone()
+    assert row["delivered"] == 0 and row["suppressed"] == "quiet_hours"
+
+
+def test_permission_denial_is_recorded_not_fatal(seeded):
+    strong_forecast(seeded)
+    cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
+    out = evaluate(seeded, cfg, FakeNotifier(fail=True), NOW.replace(hour=12))
+    assert out["permission_errors"] == 1 and out["queued"] == 1
+    row = seeded.execute("SELECT delivered, suppressed, error FROM alerts").fetchone()
+    assert row["delivered"] == 0 and row["suppressed"] == "permission" and "denied" in row["error"]
+
+
+def test_invalidations_alert_without_touching_forecasts(seeded):
+    fid = strong_forecast(seeded)
+    seeded.execute("INSERT INTO forecast_invalidations (forecast_id, invalidated_at, condition, detail)"
+                   " VALUES (?, '2025-06-30T00:00:00+00:00', 'close_below', 'support broken')", (fid,))
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
+    out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert out["invalidations"] == 1
+    assert any("INVALIDATED" in t for t, _ in notifier.sent)
+    assert seeded.execute("SELECT research_state FROM forecasts WHERE forecast_id=?", (fid,)).fetchone()[0] == "STRONG_BUY"
+    assert evaluate(seeded, cfg, notifier, NOW.replace(hour=12))["invalidations"] == 0
+
+
+def test_test_notification_is_labelled(seeded):
+    notifier = FakeNotifier()
+    out = send_test(seeded, notifier, NOW)
+    assert out["delivered"] and "TEST" in notifier.sent[0][0]
+    assert "Research / simulation only" in notifier.sent[0][1]
+    assert seeded.execute("SELECT is_test FROM alerts").fetchone()[0] == 1
+
+
+def test_quiet_hours_helper():
+    at = lambda h: datetime(2025, 1, 1, h, 30, tzinfo=datetime.now().astimezone().tzinfo)  # noqa: E731
+    assert in_quiet_hours(at(23), "22:00", "07:00")
+    assert in_quiet_hours(at(3), "22:00", "07:00")
+    assert not in_quiet_hours(at(12), "22:00", "07:00")
+    assert in_quiet_hours(at(13), "13:00", "14:00")
+
+
+# --- health and LaunchAgent ----------------------------------------------------
+
+def test_health_snapshot(seeded):
+    snap = health.snapshot(seeded, __import__("pathlib").Path("/tmp"), Config.defaults())
+    for key in ("last_tick", "paused", "providers", "queues", "counts", "resources", "alerts_enabled"):
+        assert key in snap
+    assert snap["counts"]["assets_active"] == 1
+    assert "rss_mb" in snap["resources"]
+
+
+def test_reduce_workload_rules():
+    cfg = Config.defaults().service
+    low = lambda: {"percent": 12, "on_battery": True, "charging": False}  # noqa: E731
+    full = lambda: {"percent": 80, "on_battery": False, "charging": True}  # noqa: E731
+    assert health.should_reduce(cfg, battery=low, pressure=lambda: "normal")[0] is True
+    assert health.should_reduce(cfg, battery=full, pressure=lambda: "critical")[0] is True
+    assert health.should_reduce(cfg, battery=full, pressure=lambda: "normal")[0] is False
+
+
+def test_launchagent_requires_approval_and_writes_plist(tmp_path):
+    plist = tmp_path / "agent.plist"
+    with pytest.raises(ApprovalRequired):
+        launchagent.install("/usr/bin/python3", tmp_path, tmp_path, None, approve=False, path=plist)
+    out = launchagent.install("/usr/bin/python3", tmp_path, tmp_path, None, approve=True,
+                              path=plist, run_launchctl=False)
+    assert out["installed"] and plist.exists()
+    data = launchagent.plistlib.loads(plist.read_bytes())
+    assert data["Label"] == launchagent.LABEL
+    assert data["ProgramArguments"][-2:] == ["service", "run"]
+    assert data["RunAtLoad"] is True and "LimitLoadToSessionType" not in data
+    assert str(tmp_path) in data["ProgramArguments"]
+    assert launchagent.status(plist)["installed"] is True
+    assert launchagent.uninstall(path=plist, run_launchctl=False)["removed"] is True
+    assert not plist.exists()
+
+
+# --- CLI smoke ----------------------------------------------------------------
+
+def test_cli_service_once_and_status(tmp_path, capsys):
+    from market_intelligence.cli import main
+
+    d = str(tmp_path / "svc")
+    args = ["--data-dir", d, "--as-of", "2025-06-30T23:00:00Z"]
+    assert main(args + ["fixtures", "load", "--approve"]) == 0
+    assert main(args + ["service", "once"]) == 0
+    out = capsys.readouterr().out
+    assert '"status": "ok"' in out or "ok" in out
+    assert main(["--data-dir", d, "service", "status"]) == 0
+    assert "paused=False" in capsys.readouterr().out
+    assert main(["--data-dir", d, "service", "pause"]) == 0
+    assert main(args + ["service", "once"]) == 0
+    assert "paused" in capsys.readouterr().out
