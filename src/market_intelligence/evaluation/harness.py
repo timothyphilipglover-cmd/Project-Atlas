@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 from .. import __version__
 from ..analysis.features import feature_table, snapshot
-from ..calendars import calendar_for
+from ..calendars import calendar_for, calendar_version
 from ..clock import utc_iso
 from ..data.store import load_series, preferred_provider
 from ..db.connection import write_transaction
@@ -127,6 +127,7 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
     samples = build_samples(conn, keys, horizon, band, provider_order)
     # Every setting that changes the results is part of the run's identity.
     run_id = "ev_" + hashlib.sha256(f"{asset_class}|{horizon}|{utc_iso(now)}|{len(samples)}|{band}|{folds}|{embargo}"
+                                    f"|{calendar_version()}"
                                     .encode()).hexdigest()[:16]
     criteria = dict(PROMOTION_CRITERIA)
     plan, plan_error = [], None

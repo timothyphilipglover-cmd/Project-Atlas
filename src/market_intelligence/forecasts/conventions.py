@@ -1,6 +1,6 @@
 """Versioned forecast conventions (horizons, reference, endpoint, neutral band).
 
-CONVENTION v1
+CONVENTION v2 (conv-v2, 2026-12-12; conv-v1 records keep their stored endpoints)
 - Horizons: 1–5. Stocks: n completed exchange trading sessions. Crypto: n elapsed
   24-hour periods (UTC daily bars).
 - Reference: close of the latest completed bar observable at the forecast time
@@ -13,15 +13,21 @@ CONVENTION v1
   separately). Default band 0 until validated.
 - Missing endpoint bar: outcome "missing" once the grace period has passed; it is
   never substituted with a neighbouring bar.
+- v2: sessions come from the versioned calendar (holidays, early closes, DST). The
+  endpoint is counted from the calendar's latest completed session at the forecast
+  time; if the reference bar is not that session (missing or late data), the forecast
+  abstains rather than shortening the horizon. If the calendar cannot confirm every
+  date up to the endpoint, there is no endpoint and the forecast abstains. The
+  calendar version is stored with each forecast.
 """
 
 from __future__ import annotations
 
 from datetime import date
 
-from ..calendars import Calendar
+from ..calendars import Calendar, CalendarUnknown
 
-CONVENTION_VERSION = "conv-v1"
+CONVENTION_VERSION = "conv-v2"
 MISSING_GRACE_SESSIONS = 3
 
 
@@ -44,7 +50,10 @@ def direction_of(ret: float, band: float) -> str:
 def label(bars_by_date: dict, cal: Calendar, reference: date, n: int, band: float):
     """(direction, return, endpoint_bar) or None if the endpoint bar is absent."""
     ref = bars_by_date.get(reference)
-    end = bars_by_date.get(endpoint_session(cal, reference, n))
+    try:
+        end = bars_by_date.get(endpoint_session(cal, reference, n))
+    except CalendarUnknown:
+        return None
     if ref is None or end is None:
         return None
     r = end.close / ref.close - 1

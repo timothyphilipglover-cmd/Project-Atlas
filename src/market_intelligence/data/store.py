@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from ..calendars import calendar_for
+from ..calendars import calendar_for, calendar_version
 from ..clock import parse_utc, utc_iso
 from ..registry import AssetKey
 
@@ -91,6 +91,8 @@ class Freshness:
     missing_recent: tuple[date, ...]
     calendar: str
     calendar_note: str
+    calendar_version: str = ""
+    unverified_days: int = 0  # weekdays in the window no calendar confirms (gaps not assessed)
 
     @property
     def label(self) -> str:
@@ -118,11 +120,12 @@ def assess_freshness(
         return Freshness(key.asset_id, provider, "unavailable", None, False, None, None, expected, 0, (),
                          cal.code, cal.note)
     latest = bars[-1]
-    behind = cal.sessions_between(latest.session_date, expected)
+    behind = cal.sessions_between(latest.session_date, expected, include_unknown=True)
     have = {b.session_date for b in bars}
     window_start = latest.session_date - timedelta(days=int(window * 1.6) + 5)
     expected_sessions = [d for d in cal.sessions(max(window_start, bars[0].session_date), latest.session_date)]
     missing = tuple(d for d in expected_sessions[-window:] if d not in have)
+    unverified = len(cal.unknown_days(max(window_start, bars[0].session_date), expected))
     if behind > stale_after:
         state = "stale"
     elif missing:
@@ -131,4 +134,4 @@ def assess_freshness(
         state = "current"
     return Freshness(key.asset_id, provider, state, latest.data_status, latest.is_synthetic,
                      latest.session_date, latest.observed_at, expected, behind, missing,
-                     cal.code, cal.note)
+                     cal.code, cal.note, calendar_version(), unverified)

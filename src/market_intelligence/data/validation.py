@@ -111,7 +111,7 @@ def validate_rows(
             adjustment = str(row.get("adjustment") or "none")
             if adjustment not in ADJUSTMENTS:
                 raise ValueError(f"unknown adjustment {adjustment!r}")
-            if not calendar.is_session(d):
+            if not calendar.may_be_session(d):
                 raise ValueError(f"{d} is not a {calendar.code} trading session")
             observed_at = calendar.session_close_utc(d)
             if observed_at > now:
@@ -150,6 +150,11 @@ def validate_rows(
             flags.append("outlier_return")
         if bar.volume == 0:
             flags.append("zero_volume")
+        day = calendar.state(bar.session_date)
+        if day == "unknown":
+            flags.append("calendar_unverified")
+        elif day == "special":
+            flags.append("special_hours")
         result.bars.append(_with_flags(bar, flags) if flags else bar)
         last = bar.close
     return result

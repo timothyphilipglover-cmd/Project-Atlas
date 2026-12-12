@@ -15,7 +15,7 @@ from typing import Callable
 from .. import __version__
 from ..analysis.context import group_signals, regimes, split_evidence
 from ..analysis.features import FEATURE_VERSION, feature_table, snapshot
-from ..calendars import calendar_for
+from ..calendars import CalendarUnknown, calendar_for, calendar_version
 from ..clock import utc_iso
 from ..data.store import assess_freshness, load_series, preferred_provider
 from ..db.connection import write_transaction
@@ -196,6 +196,7 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
         "run_id": run_id, "asset_id": key.asset_id, "asset_class": key.asset_class, "horizon": h,
         "horizon_unit": horizon_unit(key.asset_class), "created_at": utc_iso(datetime.now(as_of.tzinfo)),
         "as_of": utc_iso(as_of), "convention_version": CONVENTION_VERSION, "neutral_band": settings.band,
+        "calendar_version": calendar_version(),
         "model_id": model.model_id, "model_version": model.version, "model_role": role,
         "feature_version": FEATURE_VERSION, "trader_inputs_json": None,
     }
@@ -215,9 +216,20 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
     pred = model.predict(ctx, h)
     signals = group_signals(snap, rs20)
     evidence, counter = split_evidence(signals, pred.direction)
+    # The endpoint is counted from the calendar's latest completed session, never from rows.
+    expected = cal.last_completed_session(as_of)
+    try:
+        endpoint, calendar_problem = endpoint_session(cal, expected, h), ""
+    except CalendarUnknown as exc:
+        endpoint, calendar_problem = None, f"calendar cannot establish the endpoint ({exc})"
     quality_ok, why = True, ""
-    if fresh.state in ("stale", "unavailable"):
+    if calendar_problem:
+        quality_ok, why = False, calendar_problem
+    elif fresh.state in ("stale", "unavailable"):
         quality_ok, why = False, f"data {fresh.state} ({fresh.sessions_behind} sessions behind)"
+    elif ref.session_date != expected:
+        quality_ok, why = False, (f"reference bar {ref.session_date} is not the latest completed session "
+                                  f"{expected}; forecasting from it would shorten the horizon")
     elif snap.critical_missing:
         quality_ok, why = False, f"critical features missing: {', '.join(snap.critical_missing)}"
     elif "outlier_return" in ref.quality_flags:
@@ -241,8 +253,8 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
         **base,
         "reference_obs_id": ref.id, "reference_session": str(ref.session_date), "reference_price": ref.close,
         "reference_source": provider,
-        "endpoint_session": str(endpoint_session(cal, ref.session_date, h)),
-        "evaluation_deadline": utc_iso(cal.session_close_utc(endpoint_session(cal, ref.session_date, h))),
+        "endpoint_session": str(endpoint) if endpoint else None,
+        "evaluation_deadline": utc_iso(cal.session_close_utc(endpoint)) if endpoint else None,
         "predicted_direction": pred_dir,
         "probability_up": effective.probability_up if effective.probability_status == "calibrated" else None,
         "probability_status": effective.probability_status if pred_dir != "abstain" else "not_supported",

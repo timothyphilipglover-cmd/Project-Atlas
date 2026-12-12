@@ -145,7 +145,9 @@ def _mark(conn, asset_id: str, as_of: datetime, stale_after: int):
     try:
         key = AssetKey.from_id(asset_id)
         cal = calendar_for(key.asset_class, key.venue)
-        behind = cal.sessions_between(date.fromisoformat(str(bar["session_date"])), cal.last_completed_session(as_of))
+        # Approximate on unverified dates: for a staleness label, over-counting is the safe side.
+        behind = cal.sessions_between(date.fromisoformat(str(bar["session_date"])),
+                                      cal.last_completed_session(as_of), include_unknown=True)
     except (ValueError, KeyError):  # unknown venue: cannot judge age, do not claim freshness
         behind = 0
     stale = behind > stale_after

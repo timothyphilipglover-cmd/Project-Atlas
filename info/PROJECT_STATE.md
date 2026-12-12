@@ -446,7 +446,7 @@ Fixed defects A1, A3 (scope below) and A4. Crypto h3 also checked: 3 folds, gap 
 
 ---
 
-## Audit remediation — A2, A3, A5–A9 and UI SQL (2026-12-12, uncommitted)
+## Audit remediation — A2, A3, A5–A9 and UI SQL (2026-12-12, commit 38e371a)
 Every item was written test-first; each new test was observed failing for the intended
 reason before the fix (exception: the A7 contract test, which pins existing behaviour).
 
@@ -562,3 +562,230 @@ Changed expectations (by design):
 - `scripts/bench.py` was not re-run. Its `research_candidates` 21 predates the bound.
 - `PROJECT_STATE.md` and both `.docx` files now live in `info/`; CLAUDE.md and README.md
   point there.
+
+## Provider milestone — lawful historical data (2026-12-12, uncommitted)
+Decision record: `docs/providers/decision-record-2026-12-12.md`. Legend recheck appended to
+`docs/providers/legend.md` §7.
+
+**Decision.** No network adapter was added. Legend stays inactive and the fixture stays
+the offline default. The precise blocker: no candidate's storage and use terms could be
+verified from official pages.
+- Coinbase: the Exchange docs say API use binds the user to the Market Data Terms, but
+  `coinbase.com/legal/market_data` returned HTTP 403 (twice). Reported excerpts restrict
+  use to personal or research purposes, ban redistribution, and bar using the data to
+  benchmark or improve ML models without written consent. That conflicts with this app's
+  evaluation and learning pipeline.
+- Kraken: the endpoint and limits are verified, but the current docs carry no data-use
+  notice. It returns only the 720 most recent daily bars ("older data cannot be retrieved").
+- Stooq: since 2026 it reportedly needs a CAPTCHA-issued key and a browser check. The
+  terms page rendered empty. It is usable only as a manual browser download.
+
+No request was sent to any data endpoint. No accounts, keys or paid access were created.
+
+**Implemented instead (test-first): strengthened manual historical import.**
+- New `data/manual_import.py`: `import_csv`, `inspect_csv`, `ImportRefused` (carries the
+  exit code), `RESTRICTED_SOURCES`.
+- It fixes a real defect: two `--source` labels for one asset used to mix silently into
+  the single `manual` series. A second source is now refused, and observations remain
+  append-only.
+- Provenance per run: sha256, bytes, rows, first and last date, source, `exported_on`,
+  and the permission confirmation, hashed from the same bytes that were parsed.
+- `ManualCsvProvider` accepts pre-read content and a spreadsheet UTF-8 BOM.
+- CLI changes:
+  - `data import-csv` gains `--exported-on`. Exit codes: 3 without `--permitted`;
+    7 for a restricted source, mixing or an oversized file; 9 for a missing file.
+  - New `data inspect-csv` dry run. It never writes, and never adds assets.
+- README: corrected the non-existent `data freshness` command to `data status`, and
+  documented inspect and import.
+
+**Tests.** Full suite: `311 passed in 17.59s` (`.venv/bin/python -m pytest -o addopts="" -q`),
+up from 299. `tests/test_manual_import.py` has 12 tests:
+- second-source refusal plus same-source idempotency
+- provenance fields
+- refusals: no permission, Legend, Coinbase
+- Coinbase, Kraken or Stooq in `providers.enabled` is a config error
+- inspect is read-only (`total_changes` unchanged) and reports rejects, gaps, ranking and
+  watchlist status
+- the crypto date convention
+- malformed files: missing column, a non-numeric row among good rows, the row cap
+- a spreadsheet byte-order mark is accepted
+- a partial multi-asset batch keeps checkpoints only for the assets that succeeded
+- CLI end-to-end
+
+The first run failed at import (module missing). A mutation check then showed the mixing
+and restricted-source tests fail (`DID NOT RAISE`) when those guards are disabled.
+The config, partial-batch and crypto-date tests characterise behaviour that already existed.
+How the task's required tests are covered:
+- mapping collisions: `test_provider_symbol_cannot_map_two_assets`
+  (`test_repository.py`), `test_conflict_with_stored_observation_preserves_original`
+  (`test_data.py`), and the new second-source refusal
+- rate limiting: not applicable to local files; covered by the existing `RateLimiter` and
+  bounded-retry tests in `test_data.py`
+- offline fallback: `test_inactive_legend_does_not_block_others` (`test_data.py`) and the
+  new `test_cli_inspect_then_import_then_analyse_offline`
+- unauthorized sources: refusals, plus the config rejecting unknown providers
+`test_network_access_is_loopback_only` is unchanged and passes.
+
+**Smoke test (isolated).** Run through `bin/mi` with a temporary `--data-dir`, deleted
+afterwards; the real data dir was not used. The input was a **synthetic** 374-row CSV from
+the fixture generator (AAPL, 2024-01-02 to 2025-06-30).
+- `inspect-csv`: 374 valid, 0 rejected, 0 gaps.
+- Import without permission: exit 3. Legend source: exit 7.
+- Import: 374 inserted. Second source: exit 7. Same-source re-import: 374 duplicate.
+- `data show`: via `manual`, `historical`.
+- `analyze`: 5 forecasts stored.
+
+### Remaining limitations
+- No verified network source of real history. Real data needs a user-downloaded file.
+- Manual imports are stored with `is_synthetic=0`. The app cannot verify the user's
+  `--permitted` claim or the label; both are recorded as provenance.
+- A manual series cannot be replaced by another source, because observations are
+  append-only by design.
+- Restricted-source matching is by label word, so a mislabelled file is not detected.
+- Venue integrity is not enforced. A file must hold prices from the asset's own venue and
+  quote currency, and the importer cannot check this. A `COINBASE`-venue crypto asset has
+  no permitted real-data route: Coinbase is a refused source, and other exchanges' files
+  would mix venues.
+- `inspect-csv` does not compare against stored rows. Provenance `first`/`last` describe
+  the file, not the stored range: rows after the last completed session are skipped on
+  import.
+- Adjustment (splits and dividends) is whatever the file says, via the optional
+  `adjustment` column (default `none`). Stooq data is reportedly unadjusted.
+
+## Versioned calendars (2026-12-12, uncommitted)
+Docs: `docs/calendars.md` (sources, retrieval dates, coverage, unsupported list). Version
+`cal-2026.12.12+tz2026f`: the calendar tables plus the system IANA tz database read by
+`zoneinfo`.
+
+**Audit result.** The cal-v1 NYSE table (2024–2027) matched the official NYSE Group
+releases date for date, including the 2025-01-09 closure, but it had no early closes and
+used a 09:00 open. Other venues were weekday approximations that counted as sessions.
+
+**Built (test-first).**
+- `Calendar.state(d)` returns open, early_close, special, closed or unknown.
+- Verified ranges:
+  - XNYS 2024–2028, with 11 early closes at 13:00 ET.
+  - XNAS: the same table, from the NYSE Group schedule. This is a judgment call, because
+    Nasdaq's own calendar was not retrievable; its alert ETA2026-69 confirms Thanksgiving
+    2026.
+  - XETR 2026–2028, from the Deutsche Börse PDF and calendar page, with 2026-12-30 and
+    2027-12-30 marked special.
+- Opens: 09:30 ET for XNYS/XNAS, 09:00 CET for XETR.
+- Unknown dates are never confirmed sessions:
+  - `add_sessions` raises `CalendarUnknown`, and the forecast abstains with no endpoint.
+  - Data acceptance stays permissive, with a `calendar_unverified` flag.
+  - Gaps are assessed only on confirmed sessions.
+- Convention `conv-v2`:
+  - The endpoint is counted from the calendar's latest completed session at the forecast
+    time.
+  - If the reference bar is not that session (missing or late data), the forecast
+    abstains instead of shortening the horizon.
+  - Early closes set `observed_at` and the evaluation deadline.
+- Migration `0011_calendar_version.sql`: `forecasts.calendar_version`, NULL on old rows.
+  Old rows resolve with the frozen `cal-v1` calendars, so their grace windows are
+  unchanged.
+- Ingest provenance and evaluation run ids include the calendar version.
+- `mi calendars` lists coverage. `data status` and `inspect-csv` show unverified-day
+  counts and calendar status. Dashboard Settings → "Trading calendars" shows the same.
+
+**Migration rehearsal.** Run on a read-only `.backup` copy of the real DB, since deleted.
+- Migrations 0009, 0010 and 0011 applied (`max(version)` 0008 → 0011).
+- The 55 forecasts kept `calendar_version` NULL and stayed `conv-v1`; observations stayed
+  at 9,834.
+- `outcomes` ran clean with nothing due: those forecasts were created 2026-12-12, with
+  deadlines 2026-12-13 to 2026-12-18.
+- The real DB is still at 0008 and moves to 0011 on the next `bin/mi` run.
+
+**Tests.** Full suite: 339 passed (was 311). `tests/test_calendar_coverage.py` has 28
+tests:
+- weekends, holidays and early closes
+- DST, for the US, Europe and the mismatch weeks
+- Xetra coverage
+- unverified exchanges and out-of-range dates
+- crypto UTC days
+- version and coverage
+- flagged unverified bars; partial early-close bars rejected before 13:00 and accepted
+  after
+- conv-v2 and calendar version recorded
+- endpoint across Thanksgiving, with an early-close deadline
+- a missing latest bar abstains with a calendar-anchored endpoint
+- XTKS abstains with no endpoint
+- frozen cal-v1, and a legacy record resolving with the v1 grace window
+- CLI and dashboard coverage display
+
+With the previous `engine.py` restored, 3 of the 4 engine tests failed: the version
+record, the missing-latest-bar abstention and the XTKS abstention. The fourth passed,
+because the calendar alone drives it.
+
+Deliberately changed expectations:
+- `test_fixture_ingest_to_stored_forecasts` now expects `conv-v2`.
+- `test_unverified_venues_are_marked`: XETR is now verified for 2026–2028.
+- `test_strong_states_require_validated_gate` and
+  `test_engine_uses_promoted_model_with_calibrated_probabilities` now ingest the
+  2025-07-01 session before analysing at 2025-07-01. They previously forecast from the
+  2025-06-30 bar, a 1-session-shortened horizon, which conv-v2 refuses.
+- The stdlib-only test caught a `tzdata` import fallback, which was removed.
+
+**Unsupported exchanges and ranges:**
+- XTKS: JPX returned HTTP 403.
+- XETR before 2026.
+- XNYS/XNAS outside 2024–2028.
+- Every other venue code.
+
+In the fixture demo, XETR and XTKS forecasts dated in 2024–2025 now abstain, by design.
+
+## Dashboard pass (2026-12-12, uncommitted)
+The request was "improve the dashboard". Changes in `ui/render.py` and `ui/server.py`
+were written test-first, in `tests/test_dashboard_design.py` (8 tests).
+
+**Defects found and fixed:**
+- The Overview "Paper portfolio" card showed escaped markup
+  (`<span class="muted">no paper account…`).
+- XTKS and XETR rows said "abstain / not_supported" with no reason.
+- Freshness read "current" on calendars where gaps are never checked; those rows now say
+  "gaps not checked (calendar unverified)".
+- Raw JSON was rendered in the Invalidation column, cut mid-word.
+- Unformatted prices appeared (e.g. 180.77406).
+- With one equity mark, the portfolio said "No equity history yet".
+- An empty position note rendered as "unavailable".
+
+**Per page:**
+- **Overview** is now a "research board":
+  - a one-sentence summary: places used of the cap of 50, synthetic or historical counts,
+    assets abstaining on every horizon, strong-label count
+  - per asset: symbol with class, venue and quote; a data badge and freshness; the last
+    close and its date
+  - a five-cell horizon strip (▲ up, ▼ down, ◆ neutral, hatched ○ abstain, · not
+    analysed). Each cell has an `aria-label` and title giving direction, probability
+    status, research state and the abstention reason.
+  - the h1 state, muted when it is NO_ACTION
+  - a legend
+- **Asset page:**
+  - a facts list: asset, data, calendar note and unverified-day count, calendar version
+  - a dated close chart with a price axis, first and last dates, the last-close dot, and
+    missing confirmed sessions marked on the baseline
+  - per-horizon blocks: endpoint and deadline, reason, invalidation in words (only for
+    directional calls), and evidence or counter-evidence in a disclosure
+  - a shared abstention reason stated once
+  - regime shown as text
+- **All pages:**
+  - the nav marks the current page (`aria-current`), and the header shows the replay
+    clock ("as of … UTC")
+  - tables scroll inside a wrapper
+  - visible keyboard focus
+- **Settings:** a calendar-coverage table.
+
+**Visual system.** Cool paper and ink, with blue and orange for up and down (colour-blind
+safe, always paired with a glyph) and ochre for caution. Iowan Old Style for headings,
+Avenir Next with tabular figures for data. These are system fonts, so nothing is fetched,
+in keeping with the loopback-only rule. The card grid and all-caps section labels were
+removed.
+
+**Verification.**
+- Full suite: 347 passed (339 before).
+- Pages were rendered from synthetic fixture data in a temporary data dir, captured as
+  Quick Look thumbnails (light mode, desktop width) and reviewed. The dir was deleted.
+- Pages viewed: Overview, AAPL, 7203 (XTKS), Paper portfolio (one position), Accuracy,
+  Settings, Traders.
+- Dark mode and the ≤640px layout are styled but were **not** viewed.
+

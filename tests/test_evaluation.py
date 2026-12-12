@@ -592,6 +592,8 @@ def test_engine_uses_promoted_model_with_calibrated_probabilities(real_spec, see
     _, spec = real_spec
     fabricated_run(seeded, spec, "eng")
     promote(seeded, "logistic_stock", "eng", "tim", gate={"min_probability": 0.6, "min_supporting_groups": 2})
+    # conv-v2: the reference must be the latest completed session, so ingest 2025-07-01 first.
+    ingest(seeded, FixtureProvider(), [AAPL], FixedClock(datetime(2025, 7, 1, 23, tzinfo=timezone.utc)))
     analyze(seeded, [AAPL], datetime(2025, 7, 1, 23, tzinfo=timezone.utc), AnalysisSettings())
     rows = [r for r in latest_forecasts(seeded, AAPL.asset_id) if r["model_role"] == "active"]
     assert len(rows) == 5  # exactly one active record per horizon

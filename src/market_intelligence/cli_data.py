@@ -9,10 +9,10 @@ from pathlib import Path
 
 from .calendars import calendar_for
 from .data.ingest import ingest
+from .data.manual_import import ImportRefused, import_csv, inspect_csv
 from .data.store import assess_freshness, load_series, preferred_provider
 from .errors import InvalidAssetError
 from .providers import REGISTERED, get_provider
-from .providers.manual_csv import ManualCsvProvider
 from .registry import AssetKey
 
 
@@ -72,18 +72,54 @@ def cmd_import_csv(ctx) -> int:
     a = ctx.args
     key = AssetKey.from_id(a.asset)
     _keys(ctx, [key.asset_id])
-    if not a.permitted:
-        print("Manual imports require --permitted: confirm you are allowed to store this data "
-              "(provider terms / your own export).", file=sys.stderr)
-        return 3
-    provider = ManualCsvProvider(Path(a.file), key, a.source)
-    report = ingest(ctx.conn, provider, [key], ctx.clock, start=date(1900, 1, 1),
-                    provenance={"file": Path(a.file).name, "source": a.source, "permitted_by_user": True})
+    try:
+        report = import_csv(ctx.conn, Path(a.file), key, a.source, a.permitted, ctx.clock,
+                            exported_on=a.exported_on)
+    except ImportRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
     d = report.to_dict()
     ctx.emit(d, f"import run {d['run_id']} {d['status']}: {d['inserted']} inserted, "
-                f"{d['duplicates']} duplicate, {d['rejected']} rejected"
+                f"{d['duplicates']} duplicate, {d['rejected']} rejected (historical, source: {a.source})"
                 + "".join(f"\n  {k}: {v}" for k, v in d["errors"].items()))
     return 0 if report.status in ("ok", "partial") else 11
+
+
+def cmd_inspect_csv(ctx) -> int:
+    a = ctx.args
+    key = AssetKey.from_id(a.asset)
+    try:
+        r = inspect_csv(ctx.conn, Path(a.file), key, ctx.clock.now(), ctx.config.providers.enabled)
+    except ImportRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
+    lines = [f"dry run for {r['asset_id']} — nothing was stored",
+             f"file {r['file']} ({r['bytes']} bytes, sha256 {r['sha256'][:16]}…)"]
+    if r["error"]:
+        lines.append(f"cannot import: {r['error']}")
+    else:
+        lines.append(f"{r['rows']} rows, {r['first']} to {r['last']}: {r['valid']} valid, "
+                     f"{len(r['would_reject'])} would be rejected, {len(r['gaps'])} missing "
+                     f"{r['calendar']} sessions inside the range")
+        lines += [f"  reject {x['session_date']}: {x['reason']}" for x in r["would_reject"][:10]]
+        if r["gaps"]:
+            lines.append("  missing: " + ", ".join(r["gaps"][:10]) + (" …" if len(r["gaps"]) > 10 else ""))
+    lines.append(f"dates: {r['date_convention']}")
+    lo, hi = r["calendar_range"]
+    lines.append(f"calendar {r['calendar']}: {r['calendar_status']}"
+                 + (f", verified {lo} to {hi}" if lo else "")
+                 + (f"; {r['unverified_days']} weekdays in the file's range are unconfirmed"
+                    " (kept, flagged, no gap check)" if r["unverified_days"] else ""))
+    if r["outranked_by"]:
+        lines.append(f"note: {r['outranked_by']} data already exists for this asset and is preferred "
+                     "over manual data in analysis")
+    if r["manual_sources"]:
+        lines.append(f"note: existing manual data comes from {', '.join(map(repr, r['manual_sources']))};"
+                     " a different --source will be refused")
+    if r["note"]:
+        lines.append(f"note: {r['note']}")
+    ctx.emit(r, "\n".join(lines))
+    return 7 if r["error"] else 0
 
 
 def cmd_status(ctx) -> int:
@@ -103,11 +139,14 @@ def cmd_status(ctx) -> int:
             "observed_at_local": local, "expected_session": str(f.expected_session),
             "sessions_behind": f.sessions_behind, "missing_recent": [str(d) for d in f.missing_recent],
             "rejections": rejected, "calendar": f.calendar, "calendar_note": f.calendar_note,
+            "calendar_version": f.calendar_version, "unverified_days": f.unverified_days,
         })
     header = f"as of {now.isoformat(timespec='minutes')} (UTC)"
     lines = [f"{r['asset_id']:<28} {str(r['provider']):<8} {str(r['data_status']):<10} {r['freshness']:<11}"
              f" last={r['latest_session']} ({r['observed_at_local']}) behind={r['sessions_behind']}"
-             f" gaps60={len(r['missing_recent'])} rejected={r['rejections']}" for r in rows]
+             f" gaps60={len(r['missing_recent'])} rejected={r['rejections']}"
+             + (f" calendar-unverified days={r['unverified_days']} (gaps not assessed)" if r["unverified_days"] else "")
+             for r in rows]
     ctx.emit(rows, "\n".join([header, *lines]) if rows else "watchlist is empty")
     return 0
 
@@ -138,7 +177,23 @@ def cmd_show(ctx) -> int:
     return 0
 
 
+def cmd_calendars(ctx) -> int:
+    from . import calendars
+
+    rows = calendars.coverage()
+    lines = [f"calendar version {calendars.calendar_version()}"]
+    for r in rows:
+        rng = f"{r['verified_from']} to {r['verified_to']}" if r["verified_from"] else (
+            "continuous" if r["calendar"].startswith("CRYPTO") else "no verified dates")
+        lines.append(f"{r['calendar']:<11} {r['status']:<10} {rng:<26} {r['hours']:<20}"
+                     f" early closes {len(r['early_closes'])}\n            {r['note']}\n            source: {r['source']}")
+    lines.append("Unknown dates are never treated as sessions: forecasts abstain there.")
+    ctx.emit(rows, "\n".join(lines))
+    return 0
+
+
 def register(sub) -> None:
+    sub.add_parser("calendars", help="calendar coverage, sources and limitations").set_defaults(fn=cmd_calendars)
     sub.add_parser("providers", help="provider status and verification notes").set_defaults(fn=cmd_providers)
     data = sub.add_parser("data", help="market data ingestion and inspection").add_subparsers(dest="sub", required=True)
     ing = data.add_parser("ingest", help="incremental fetch for watchlist assets")
@@ -152,7 +207,12 @@ def register(sub) -> None:
     imp.add_argument("--asset", required=True)
     imp.add_argument("--source", required=True, help="where the data came from (recorded as provenance)")
     imp.add_argument("--permitted", action="store_true", help="confirm you may store this data")
+    imp.add_argument("--exported-on", type=date.fromisoformat, help="YYYY-MM-DD the file was downloaded")
     imp.set_defaults(fn=cmd_import_csv)
+    ins = data.add_parser("inspect-csv", help="dry run: check a CSV before importing (stores nothing)")
+    ins.add_argument("file")
+    ins.add_argument("--asset", required=True)
+    ins.set_defaults(fn=cmd_inspect_csv)
     st = data.add_parser("status", help="freshness, gaps and errors per asset")
     st.add_argument("--asset", action="append")
     st.set_defaults(fn=cmd_status)

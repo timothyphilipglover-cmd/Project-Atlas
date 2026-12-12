@@ -40,7 +40,10 @@ any predictive ability.
 ```sh
 bin/mi asset list | add | remove        # watchlist, max 50 stocks + crypto combined
 bin/mi data ingest [--faults]          # fetch/validate/store; rejected rows are reported
-bin/mi data freshness                  # current / stale / incomplete / unavailable per asset
+bin/mi data status                     # current / stale / incomplete / unavailable per asset
+bin/mi calendars                       # exchange calendar coverage, sources, unverified venues
+bin/mi data inspect-csv FILE --asset ID   # dry run: rows, rejects, gaps; stores nothing
+bin/mi data import-csv FILE --asset ID --source LABEL --permitted [--exported-on DATE]
 bin/mi analyze                         # screening + forecasts, stored as-of
 bin/mi forecast list --asset stock:XNAS:AAPL:USD
 bin/mi outcomes                        # score due forecasts on their exact endpoint
@@ -102,7 +105,12 @@ macOS 27.2.1). On that machine a full 50-asset tick took ~0.5 s of CPU and peak 
 - Legend — adapter present but **inactive**. Public documentation shows an own-account trading
   API with no market data and terms that disallow bots; nothing is enabled. See
   `docs/providers/legend.md`.
-- Manual CSV import — user-provided files with provenance and consent recorded.
+- Manual CSV import — the only route for real history. No network source has verifiable
+  terms (`docs/providers/decision-record-2026-12-12.md`). Use a daily OHLCV file you
+  downloaded yourself and may store. `--permitted` is required. Legend or Coinbase source
+  labels are refused, and so is a second source for an asset that already has manual data.
+  Each run records file name, sha256, size, row range, source and export date. Imported
+  bars are `historical`, never live. Run `data inspect-csv` first.
 - OpenBB / GS Quant / TradingAgents — reviewed, all deferred with reasons in
   `docs/integrations/oss-evaluation.md`.
 - Ollama — optional, off by default, loopback only, bounded queue, budget and timeout.

@@ -40,6 +40,9 @@ def test_crypto_is_continuous_utc_days():
 
 
 def test_unverified_venues_are_marked():
-    assert not calendar_for("stock", "XETR").verified
+    # cal-2026.12.12: XETR is verified for 2026–2028 only (was wholly unverified in cal-v1).
+    xetr = calendar_for("stock", "XETR")
+    assert xetr.state(date(2026, 6, 1)) == "open" and xetr.state(date(2025, 6, 2)) == "unknown"
+    assert not calendar_for("stock", "XTKS").verified
     assert "unverified" in calendar_for("stock", "XTKS").note
     assert "approximation" in calendar_for("stock", "ZZZZ").note

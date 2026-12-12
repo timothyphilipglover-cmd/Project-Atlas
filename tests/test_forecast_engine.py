@@ -37,7 +37,7 @@ def test_fixture_ingest_to_stored_forecasts(seeded):
     assert {(r["asset_id"], r["horizon"]) for r in rows} == {
         (AAPL.asset_id, h) for h in range(1, 6)} | {(BTC.asset_id, h) for h in range(1, 6)}
     r = [x for x in rows if x["asset_id"] == AAPL.asset_id and x["horizon"] == 3][0]
-    assert r["horizon_unit"] == "session" and r["convention_version"] == "conv-v1"
+    assert r["horizon_unit"] == "session" and r["convention_version"] == "conv-v2"
     assert r["is_synthetic"] == 1 and r["reference_source"] == "fixture"
     assert r["probability_up"] is None and r["probability_status"] == "not_calibrated"
     assert r["range_low"] < r["reference_price"] < r["range_high"]
@@ -63,6 +63,8 @@ def test_strong_states_require_validated_gate(seeded):
 
     resolver = lambda c, a: [(Calibrated(), OPEN_GATE, "active")]  # noqa: E731
     analyze(seeded, [AAPL], NOW, settings())
+    # conv-v2: the reference must be the latest completed session, so ingest 2025-07-01 first.
+    ingest(seeded, FixtureProvider(), [AAPL], FixedClock(datetime(2025, 7, 1, 23, tzinfo=timezone.utc)))
     report = analyze(seeded, [AAPL], datetime(2025, 7, 1, 23, tzinfo=timezone.utc), settings(), resolver=resolver)
     strong = [r for r in latest_forecasts(seeded) if r["research_state"].startswith("STRONG")]
     assert strong, (report.states, report.abstained)

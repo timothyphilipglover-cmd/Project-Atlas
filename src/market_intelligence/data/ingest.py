@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from ..calendars import calendar_for
+from ..calendars import calendar_for, calendar_version
 from ..clock import Clock, utc_iso
 from ..db.connection import write_transaction
 from ..providers.base import ProviderError, ProviderUnavailable, TransientProviderError
@@ -54,7 +54,8 @@ def ingest(
     run_id = conn.execute(
         "INSERT INTO ingest_runs (provider, started_at, status, assets_requested, provenance)"
         " VALUES (?,?,?,?,?)",
-        (info.name, utc_iso(now), "running", len(keys), json.dumps(provenance or {})),
+        (info.name, utc_iso(now), "running", len(keys),
+         json.dumps({**(provenance or {}), "calendar_version": calendar_version()})),
     ).lastrowid
     report = IngestReport(run_id, info.name, assets=len(keys))
 

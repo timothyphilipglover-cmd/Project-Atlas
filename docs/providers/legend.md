@@ -66,3 +66,22 @@ Caveats: Hyperliquid's own terms for storage and redistribution were **not revie
 | Stooq daily CSV, `https://stooq.com/q/d/l/?s=<sym>&i=d` | Global stocks, indices, FX | Free CSV. Secondary sources disagree on whether a key or CAPTCHA is now required (UNVERIFIED). | Secondary sources report **personal use only**, redistribution with consent only, and an unpublished daily hit limit per IP. The official Stooq terms page was not retrieved, so all of this is UNVERIFIED. Unadjusted prices, no dividends. Treat as a manual-download fallback at most. |
 
 Both need a terms check before any automated use. The fixture/replay adapter stays the default for offline development.
+
+## 7. Recheck (2026-12-12)
+
+`https://docs.legend.trade/llms.txt` (fetched 2026-12-12) lists only Trading API sections
+and connectors. It documents no market-data API and no endpoint for other traders'
+histories. The conclusion in section 5 stands: the adapter stays **inactive**.
+
+The section 6 candidates were re-reviewed in `docs/providers/decision-record-2026-12-12.md`:
+- Coinbase: rejected. Its Market Data Terms bind API use, but the page could not be
+  retrieved (HTTP 403), and a reported clause bars model benchmarking or training without
+  consent.
+- Kraken: rejected. Its terms are unverified, and it returns only the 720 most recent
+  daily bars.
+- Stooq: manual browser download only. Its terms page was not retrievable, and it
+  reportedly allows personal use only.
+
+The manual CSV import was strengthened instead. It refuses a second source for an
+existing series and refuses restricted sources, records file provenance (sha256, size,
+rows, range, export date), and has a dry-run `mi data inspect-csv`.

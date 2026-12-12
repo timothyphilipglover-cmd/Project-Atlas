@@ -79,7 +79,7 @@ class FixtureProvider:
         base_volume = rng.uniform(2e5, 5e6)
         drift, vol_mult, regime_left = 0.0, 1.0, 0
         rows = []
-        for d in cal.sessions(FIXTURE_START, end):
+        for d in cal.sessions(FIXTURE_START, end, include_unknown=True):
             if regime_left <= 0:
                 drift = rng.choice([-1, 0, 0, 1]) * rng.uniform(0.0003, 0.0015)
                 vol_mult = rng.choice([0.7, 1.0, 1.0, 1.6])

@@ -20,7 +20,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from ..calendars import calendar_for
+from ..calendars import CalendarUnknown, calendar_for
 from ..clock import parse_utc, utc_iso
 from ..db.connection import write_transaction
 from ..forecasts.conventions import MISSING_GRACE_SESSIONS, direction_of
@@ -72,7 +72,9 @@ def _evaluate(conn, f: ForecastView, now: datetime) -> dict | None:
     if f["predicted_direction"] == "abstain":
         return {"forecast_id": fid, "status": "abstained", "evaluated_at": utc_iso(now),
                 "note": "model abstained; counted in coverage, not accuracy"}
-    cal = calendar_for(f["asset_class"], "crypto" if f["asset_class"] == "crypto" else _venue_of(conn, f["asset_id"]))
+    # Records without a calendar_version predate versioning: resolve them with cal-v1.
+    cal = calendar_for(f["asset_class"], "crypto" if f["asset_class"] == "crypto" else _venue_of(conn, f["asset_id"]),
+                       version=f["calendar_version"])
     provider = f["reference_source"]
     endpoint = date.fromisoformat(f["endpoint_session"])
     ref_session = date.fromisoformat(f["reference_session"])
@@ -91,8 +93,11 @@ def _evaluate(conn, f: ForecastView, now: datetime) -> dict | None:
                         "note": f"{kind} {level} on {b['session_date']}"}
     end_bar = next((b for b in bars if b["session_date"] == endpoint.isoformat()), None)
     if end_bar is None:
-        grace_end = cal.add_sessions(endpoint, MISSING_GRACE_SESSIONS)
-        if now < cal.session_close_utc(grace_end):
+        try:
+            grace_deadline = cal.session_close_utc(cal.add_sessions(endpoint, MISSING_GRACE_SESSIONS))
+        except CalendarUnknown:  # grace runs past the verified range: wait a conservative week
+            grace_deadline = cal.session_close_utc(endpoint) + timedelta(days=7)
+        if now < grace_deadline:
             return None
         later = conn.execute(
             "SELECT min(session_date) FROM observations WHERE asset_id=? AND provider=? AND session_date > ?"

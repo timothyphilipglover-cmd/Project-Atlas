@@ -16,6 +16,7 @@ token check.
 
 from __future__ import annotations
 
+import html
 import json
 import secrets
 import sqlite3
@@ -26,6 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from ..alerts.engine import alert_counts
+from .. import calendars
+from ..calendars import calendar_for
 from ..clock import Clock
 from ..config import Config
 from ..data.store import assess_freshness, latest_bar, load_series, preferred_provider
@@ -66,59 +69,80 @@ class Dashboard:
     def save_prefs(self, conn, values: dict) -> None:
         save_view_preferences(conn, values, self.clock.now())
 
+    def _page(self, title: str, body: str, current: str | None = None) -> str:
+        return R.page(title, body, current=current, as_of=self.clock.now())
+
     # -- pages ---------------------------------------------------------------
     def overview(self, conn) -> str:
         now = self.clock.now()
         prefs = self.prefs(conn)
         assets = AssetRepository(conn).list()
-        latest = {(f["asset_id"], f["horizon"]): f for f in latest_forecasts(conn, limit=500)}
-        rows = []
+        latest: dict = {}
+        for f in latest_forecasts(conn, limit=500):
+            if f["model_role"] == "active":
+                latest.setdefault((f["asset_id"], f["horizon"]), f)
+        rows, kinds, all_abstain = [], {"synthetic": 0, "historical": 0, "none": 0}, []
         for a in assets:
             if prefs["class_filter"] != "all" and a.asset_class != prefs["class_filter"]:
                 continue
-            states = [latest[(a.asset_id, h)] for h in range(1, 6) if (a.asset_id, h) in latest]
-            if prefs["state_filter"] != "all" and not any(s["research_state"] == prefs["state_filter"] for s in states):
+            by_h = {h: latest[(a.asset_id, h)] for h in range(1, 6) if (a.asset_id, h) in latest}
+            if prefs["state_filter"] != "all" and not any(f["research_state"] == prefs["state_filter"]
+                                                          for f in by_h.values()):
                 continue
-            f1 = latest.get((a.asset_id, 1))
             key = AssetKey.from_id(a.asset_id)
             fresh = assess_freshness(conn, key, now, self.config.providers.enabled,
                                      self.config.data.stale_after_periods)
             # the same single provider freshness used, observable now (never stitched)
             last = latest_bar(conn, a.asset_id, fresh.provider, now) if fresh.provider else None
+            kinds["none" if last is None else "synthetic" if last.is_synthetic else "historical"] += 1
+            if by_h and all(f["predicted_direction"] == "abstain" for f in by_h.values()):
+                all_abstain.append(key.symbol)
+            href = html.escape(f"/asset?asset_id={a.asset_id}")
             rows.append([
-                f'<a href="/asset?asset_id={a.asset_id}">{R.esc(a.asset_id)}</a>'
-                + (" " + R.synthetic_badge(last.is_synthetic) if last else ""),
-                R.esc(a.asset_class),
-                R.esc(last.close) if last else '<span class="muted">no data</span>',
-                f'{R.esc(fresh.state)} <span class="k">({R.esc(fresh.data_status or "—")})</span>',
-                R.esc(f1["research_state"]) if f1 else '<span class="muted">not analysed</span>',
-                R.esc(f1["predicted_direction"]) if f1 else "—",
-                R.esc(f1["probability_status"]) if f1 else "—",
+                f'<a class="sym" href="{href}"><span class="t">{R.esc(key.symbol)}</span><small>{R.esc(a.asset_class)} on '
+                f'{R.esc(key.venue)}, {R.esc(key.quote_currency)}</small></a>',
+                (R.data_badge(last.is_synthetic, last.data_status, quiet=True) if last
+                 else R.data_badge(False, None, quiet=True))
+                + f'<div class="k">{R.esc(fresh.state)}'
+                + (", gaps not checked (calendar unverified)" if fresh.unverified_days else "") + "</div>",
+                (f'{R.fmt_price(last.close)}<div class="k">{R.esc(last.session_date)}</div>' if last
+                 else '<span class="muted">no data</span>'),
+                R.horizon_strip(by_h) if by_h else '<span class="muted">not analysed</span>',
+                (R.esc(by_h[1]["research_state"]) if by_h[1]["research_state"] != "NO_ACTION"
+                 else '<span class="muted">no action</span>') if 1 in by_h else "—",
             ])
+        n_strong = sum(1 for f in latest.values() if str(f["research_state"]).startswith("STRONG"))
+        lede = [f"{len(assets)} of {self.config.watchlist.max_assets} watchlist places used (stocks and "
+                f"crypto combined)."]
+        parts = [f"{n} {label}" for label, n in (("synthetic demo series", kinds["synthetic"]),
+                                                  ("historical series", kinds["historical"]),
+                                                  ("assets without data", kinds["none"])) if n]
+        if parts:
+            lede.append("Showing " + ", ".join(parts) + ".")
+        if all_abstain:
+            lede.append(f"{', '.join(all_abstain)} abstain on every horizon; hover a cell for the reason.")
+        lede.append(f"{n_strong} strong label{'s' if n_strong != 1 else ''}; strong labels need a validated gate.")
         s = ledger.summary(conn, now, self.config.data.stale_after_periods)
-        portfolio = (f'equity {R.fmt_money(s.get("equity"))} · return {R.fmt_pct(s.get("total_return"))} '
-                     f'· exposure {R.fmt_num(s.get("exposure_pct"))}%') if s.get("initialised") else \
-            '<span class="muted">no paper account initialised</span>'
+        portfolio = (f'equity {R.fmt_money(s.get("equity"))}, return {R.fmt_pct(s.get("total_return"))}, '
+                     f'exposure {R.fmt_num(s.get("exposure_pct"))}%' if s.get("initialised")
+                     else "no paper account yet (create one with mi sim init)")
         health_snap = health.snapshot(conn, self.data_dir, self.config)
         alerts = alert_counts(conn)
+        side = R.facts([
+            ("Paper portfolio", R.esc(portfolio)),
+            ("Alerts", R.esc(f"{alerts['total']} recorded, {alerts['delivered']} delivered; alerts are "
+                             + ("enabled" if self.config.alerts.enabled else "disabled"))),
+            ("Background service", R.esc(("paused" if health_snap["paused"] else "active")
+                                         + f", last tick {R.when(health_snap['last_tick'])}")),
+        ])
         body = (
-            '<h1>Overview</h1><div class="grid">'
-            + R.card("Watchlist", str(health_snap["counts"]["assets_active"]),
-                     [f'cap {self.config.watchlist.max_assets} stocks + crypto combined'], tag="paper")
-            + R.card("Latest states", str(sum(1 for f in latest.values() if f["research_state"].startswith("STRONG"))),
-                     ["strong labels require a validated gate"])
-            + R.card("Paper portfolio", None, [portfolio], tag="simulation")
-            + R.card("Alerts", f"{alerts['total']}", [f"{alerts['delivered']} delivered",
-                                                "disabled" if not self.config.alerts.enabled else "enabled"])
-            + R.card("Background", "paused" if health_snap["paused"] else "active",
-                     [f'last tick {R.when(health_snap["last_tick"])}'])
-            + "</div>"
-            + '<h2>Watchlist</h2>'
-            + R.table(["Asset", "Class", "Last close", "Freshness", "State (h1)", "Direction", "Probability"],
-                      rows)
+            '<h1>Research board</h1><p class="lede">' + R.esc(" ".join(lede)) + "</p>"
+            + R.table(["Asset", "Data", "Last close", "Horizons 1–5", "State (h1)"], rows, num_cols=(2,))
+            + R.strip_legend()
             + '<p class="k">Synthetic rows are demo data, not market prices. "not analysed" means no forecast '
-              'exists yet; it is not a signal.</p>')
-        return R.page("Overview", body)
+              "exists yet; it is not a signal.</p>"
+            + "<h2>Around the board</h2>" + side)
+        return self._page("Overview", body, "/")
 
     def asset(self, conn, asset_id: str) -> str:
         now = self.clock.now()
@@ -126,45 +150,82 @@ class Dashboard:
         try:
             a = AssetRepository(conn).get(key.asset_id)
         except AssetNotFound:
-            return R.page("Unknown asset", '<h1>Unknown asset</h1><p class="empty">Not in the registry.</p>')
+            return self._page("Unknown asset", '<h1>Unknown asset</h1><p class="empty">Not in the registry.</p>')
         provider = preferred_provider(conn, key.asset_id, self.config.providers.enabled)
         bars = load_series(conn, key.asset_id, provider, now) if provider else []
         fresh = assess_freshness(conn, key, now, self.config.providers.enabled,
                                  self.config.data.stale_after_periods)
-        ch = R.sparkline([b.close for b in bars[-120:]]) if bars else '<p class="empty">No observations.</p>'
+        cal = calendar_for(key.asset_class, key.venue)
+        if bars:
+            have = {b.session_date for b in bars}
+            gaps = [d.isoformat() for d in cal.sessions(bars[0].session_date, bars[-1].session_date) if d not in have]
+            chart = R.price_chart([(b.session_date.isoformat(), b.close) for b in bars], gaps)
+        else:
+            chart = '<p class="empty">No observations stored for this asset yet.</p>'
+        facts = R.facts([
+            ("Asset", R.esc(f"{a.name or key.symbol}, {a.asset_class} on {a.venue}, quoted in {a.quote_currency}")),
+            ("Data", (R.data_badge(bars[-1].is_synthetic, bars[-1].data_status) if bars else "")
+             + " " + R.esc(f"from {provider or 'no provider'}, {fresh.state}, latest session "
+                           f"{fresh.latest_session or '—'}, {fresh.sessions_behind} behind")),
+            ("Calendar", R.esc(f"{cal.code}: {cal.note}")
+             + (f'<div class="k">{fresh.unverified_days} recent weekdays are unconfirmed; gaps there are not '
+                "assessed.</div>" if fresh.unverified_days else "")),
+            ("Calendar version", R.esc(fresh.calendar_version or "—")),
+        ])
+        forecasts = [f for f in latest_forecasts(conn, key.asset_id, limit=10)]
+        forecasts.sort(key=lambda f: (f["horizon"], f["model_role"] != "active"))
+        reasons = {f["state_reason"] for f in forecasts}
+        shared = (next(iter(reasons)) if forecasts and len(reasons) == 1
+                  and all(f["predicted_direction"] == "abstain" for f in forecasts) else None)
+        blocks = ((f'<p class="lede">Every horizon abstains: {R.esc(shared)}.</p>' if shared else "")
+                  + "".join(self._horizon_block(f, show_reason=shared is None) for f in forecasts)) or \
+            '<p class="empty">No forecasts yet. Run mi analyze to create them.</p>'
         feats = ""
         if len(bars) >= 60:
             table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
             snap = snapshot(bars, table, len(bars) - 1)
             reg = regimes(table, bars, len(bars) - 1)
-            feats = R.table(["Feature", "Value", "Group"], [
-                [R.esc(name), R.esc(R.fmt_num(val, 4) if val is not None else None), R.esc(missing)]
-                for (name, val), missing in zip(snap.values.items(), [
-                    "missing" if v is None else "" for v in snap.values.values()])]) \
-                + f'<p class="k">Regime: {R.esc(json.dumps(reg))}</p>'
-        forecasts = latest_forecasts(conn, key.asset_id, limit=10)
-        frows = [[R.esc(f"h{f['horizon']} {f['horizon_unit']}"), R.esc(f["predicted_direction"]),
-                  R.esc(f["probability_status"]),
-                  R.esc(R.fmt_num(f["probability_up"], 3) if f["probability_up"] is not None else "not calibrated"),
-                  R.esc(f["research_state"]), R.esc("; ".join(f.json("evidence_json") or [])[:220]),
-                  R.esc("; ".join(f.json("counter_evidence_json") or [])[:160]),
-                  R.esc(json.dumps(f.json("invalidation_json"))[:160]),
-                  R.esc(f["endpoint_session"])] for f in forecasts]
-        body = (f'<h1>{R.esc(key.asset_id)} {R.synthetic_badge(bars[0].is_synthetic if bars else False)}</h1>'
-                f'<div class="grid">'
-                + R.card("Metadata", None, [f"class {a.asset_class} · venue {a.venue} · quote {a.quote_currency}",
-                                            f"name {a.name or '—'} · source {a.source}"])
-                + R.card("Provenance", provider or "none",
-                         [f"freshness {fresh.state} · {fresh.data_status or '—'}",
-                          f"calendar {fresh.calendar} ({fresh.calendar_note})",
-                          f"latest {fresh.latest_session or '—'} · behind {fresh.sessions_behind}"])
-                + "</div>"
-                + "<h2>Price (stored observations)</h2>" + ch
-                + "<h2>Forecasts (1–5 horizons)</h2>"
-                + R.table(["Horizon", "Direction", "Probability", "p(up)", "State", "Evidence",
-                           "Counter-evidence", "Invalidation", "Endpoint"], frows)
-                + "<h2>Indicators (latest, as-of)</h2>" + (feats or '<p class="empty">Insufficient history.</p>'))
-        return R.page(key.asset_id, body)
+            feats = (R.table(["Indicator", "Value"], [[R.esc(name), R.esc(R.fmt_num(val, 4)) if val is not None
+                                                        else '<span class="muted">missing</span>']
+                                                       for name, val in snap.values.items()], num_cols=(1,))
+                     + R.facts([(str(k).replace("_", " "), R.esc(v)) for k, v in reg.items()]))
+        body = (f'<h1>{R.esc(key.symbol)}{R.synthetic_badge(bars[-1].is_synthetic if bars else False)}</h1>'
+                f'<p class="k">{R.esc(key.asset_id)}</p>' + facts
+                + "<h2>Closes</h2>" + chart
+                + "<h2>Forecasts (1–5 horizons)</h2>" + blocks
+                + "<h2>Indicators at the latest bar</h2>" + (feats or '<p class="empty">Needs 60 bars.</p>'))
+        return self._page(key.asset_id, body)
+
+    @staticmethod
+    def _horizon_block(f, show_reason: bool = True) -> str:
+        unit = "session" if f["horizon_unit"] == "session" else "day (UTC)"
+        n = f["horizon"]
+        prob = (f"p(up) {f['probability_up']:.2f}" if f["probability_up"] is not None
+                else str(f["probability_status"]).replace("_", " "))
+        if f["endpoint_session"]:
+            when_line = f"Scored on the {f['endpoint_session']} close (after {R.when(f['evaluation_deadline'])})."
+        else:
+            when_line = "No endpoint."
+        evidence = f.json("evidence_json") or []
+        counter = f.json("counter_evidence_json") or []
+        directional = f["predicted_direction"] in ("up", "down")
+        ends = R.invalidation_text(f.json("invalidation_json")) if directional else []
+        detail = ""
+        if evidence or counter:
+            detail = (f"<details><summary>Evidence ({len(evidence)}) and counter-evidence ({len(counter)})</summary>"
+                      + ("<p class=\"k\">For</p><ul>" + "".join(f"<li>{R.esc(e)}</li>" for e in evidence) + "</ul>"
+                         if evidence else "")
+                      + ("<p class=\"k\">Against</p><ul>" + "".join(f"<li>{R.esc(c)}</li>" for c in counter)
+                         + "</ul>" if counter else "") + "</details>")
+        return ('<section class="horizon"><div class="head">'
+                f'<b>h{n}</b><span class="k">{n} {unit}{"s" if n > 1 and unit == "session" else ""}</span>'
+                f'{R.direction_tag(f["predicted_direction"])}<span>{R.esc(f["research_state"])}</span>'
+                f'<span class="k">{R.esc(prob)}</span>'
+                f'<span class="k">model {R.esc(f["model_id"])} ({R.esc(f["model_role"])})</span></div>'
+                f'<p class="k">{R.esc(when_line)}</p>'
+                + (f"<p>{R.esc(f['state_reason'])}</p>" if f["state_reason"] and show_reason else "")
+                + ("<ul>" + "".join(f"<li>{R.esc(e)}</li>" for e in ends) + "</ul>" if ends else "")
+                + detail + "</section>")
 
     def accuracy(self, conn) -> str:
         out = []
@@ -193,12 +254,12 @@ class Dashboard:
                 + R.table(["Run", "When", "Class", "H", "Samples", "Status"],
                           [[R.esc(e["run_id"]), R.when(e["created_at"]), R.esc(e["asset_class"]), R.esc(e["horizon"]),
                             R.esc(e["samples"]), R.esc(e["status"])] for e in evals]))
-        return R.page("Accuracy", body)
+        return self._page("Accuracy", body, "/accuracy")
 
     def portfolio(self, conn) -> str:
         s = ledger.summary(conn, self.clock.now(), self.config.data.stale_after_periods)
         if not s.get("initialised"):
-            return R.page("Paper portfolio", '<h1>Paper portfolio</h1><p class="empty">No paper account '
+            return self._page("Paper portfolio", '<h1>Paper portfolio</h1><p class="empty">No paper account '
                                              'initialised. Run <code>mi sim init</code>.</p>')
         eq = ledger.equity_curve(conn)
         body = ('<h1>Paper portfolio <span class="tag">simulation</span></h1>'
@@ -213,12 +274,14 @@ class Dashboard:
                 + R.card("Costs", None, [f"fees {s['costs']['fees_bps']} bps · spread {s['costs']['spread_bps']} bps",
                                          f"slippage {s['costs']['slippage_bps']} bps"])
                 + "</div>"
-                + "<h2>Equity</h2>" + (R.sparkline(eq) if len(eq) >= 2 else '<p class="empty">No equity history yet.</p>')
+                + "<h2>Equity</h2>" + (R.sparkline(eq) if len(eq) >= 2 else
+                                       f'<p class="empty">{len(eq)} equity mark{"" if len(eq) == 1 else "s"} so far; '
+                                       "the chart needs two. Record one with mi sim mark.</p>")
                 + "<h2>Open positions</h2>"
                 + R.table(["Asset", "Qty", "Entry", "Mark", "Value", "Unrealised", "Note"], [
                     [R.esc(p["asset_id"]), R.esc(R.fmt_num(p["qty"])), R.esc(R.fmt_num(p["entry_price"], 4)),
                      R.esc(R.fmt_num(p["mark_price"], 4)), R.esc(R.fmt_money(p["market_value"])),
-                     R.esc(R.fmt_money(p["unrealised_pnl"])), R.esc(p["note"] or None)]
+                     R.esc(R.fmt_money(p["unrealised_pnl"])), R.esc(p["note"]) if p["note"] else ""]
                     for p in s["positions"]])
                 + "<h2>Closed positions</h2>"
                 + R.table(["Asset", "Entry", "Exit", "Realised", "Forecast"], [
@@ -228,7 +291,7 @@ class Dashboard:
                 + f'<p class="k">{R.esc(s["note"])}. Benchmark: '
                 + (R.esc(f'{s["benchmark"]["return"]:+.2%} ({s["benchmark"]["asset_id"]})')
                    if s["benchmark"].get("available") else "unavailable (none configured)") + "</p>")
-        return R.page("Paper portfolio", body)
+        return self._page("Paper portfolio", body, "/portfolio")
 
     def traders(self, conn) -> str:
         imports = trader_research.recent_imports(conn, 20)
@@ -245,7 +308,7 @@ class Dashboard:
                      R.esc(json.dumps({k: json.loads(s["payload_json"]).get(k) for k in
                                        ("trades", "closed_trades", "win_rate_closed")}))] for s in studies[:10]])
                 + '<p class="k">Selection bias applies: chosen traders, incomplete histories, survivorship.</p>')
-        return R.page("Traders", body)
+        return self._page("Traders", body, "/traders")
 
     def settings(self, conn) -> str:
         prefs = self.prefs(conn)
@@ -275,8 +338,9 @@ class Dashboard:
                 f"<code>{R.esc(str(c.source or 'built-in defaults'))}</code>; edit the TOML file and restart. "
                 "Startup persistence is opt-in only (mi service install --approve).</p>"
                 + R.table(["Setting", "Value", "Note"], [[R.esc(a), R.esc(b), R.esc(d)] for a, b, d in rows])
-                + "<h2>View settings (stored locally)</h2>" + form)
-        return R.page("Settings", body)
+                + "<h2>View settings (stored locally)</h2>" + form
+                + _calendar_section())
+        return self._page("Settings", body, "/settings")
 
     def health_json(self, conn) -> dict:
         snap = health.snapshot(conn, self.data_dir, self.config)
@@ -309,6 +373,19 @@ class Dashboard:
 
 
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def _calendar_section() -> str:
+    rows = [[R.esc(c["calendar"]), R.esc(c["status"]),
+             '<span class="nw">' + R.esc(f'{c["verified_from"]} to {c["verified_to"]}' if c["verified_from"] else
+                                         ("continuous" if c["calendar"].startswith("CRYPTO") else "none")) + "</span>",
+             str(len(c["early_closes"])), R.esc(f'{c["hours"]}. {c["note"]}')] for c in calendars.coverage()]
+    return ("<h2>Trading calendars</h2><p class=\"k\">Version <code>"
+            + R.esc(calendars.calendar_version()) + "</code>. Outside the verified range, and on unverified "
+            "exchanges, weekdays are not treated as confirmed sessions: forecasts abstain and gaps are not "
+            "assessed. Sources: docs/calendars.md.</p>"
+            + R.table(["Calendar", "Status", "Verified range", "Early closes", "Hours and limitations"], rows,
+                      num_cols=(3,)))
 
 
 def allowed_hosts(port: int) -> set[str]:
