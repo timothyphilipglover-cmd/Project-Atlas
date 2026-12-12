@@ -238,6 +238,15 @@ def record_equity(conn: sqlite3.Connection, as_of: datetime, stale_after: int = 
     return {"session": session, "equity": s["equity"], "benchmark_equity": bench_equity}
 
 
+def equity_curve(conn: sqlite3.Connection) -> list[float]:
+    return [r["equity"] for r in conn.execute("SELECT equity FROM sim_equity ORDER BY session_date")]
+
+
+def closed_positions(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM sim_positions WHERE status='closed' ORDER BY id DESC LIMIT ?", (limit,))]
+
+
 def history(conn: sqlite3.Connection) -> dict:
     return {
         "positions": [dict(r) for r in conn.execute(

@@ -43,16 +43,19 @@ bin/mi data ingest [--faults]          # fetch/validate/store; rejected rows are
 bin/mi data freshness                  # current / stale / incomplete / unavailable per asset
 bin/mi analyze                         # screening + forecasts, stored as-of
 bin/mi forecast list --asset stock:XNAS:AAPL:USD
-bin/mi outcomes resolve                # score due forecasts on their exact endpoint
+bin/mi outcomes                        # score due forecasts on their exact endpoint
 bin/mi evaluate run --class stock --horizon 1   # purged walk-forward vs baselines
 bin/mi models list                     # candidates, promotions, rollbacks (manual only)
+bin/mi models promote MODEL VERSION    # dry run: criteria checked against the STORED evaluation run
+#   add --approve --approved-by NAME [--gate-min-probability P --gate-min-groups N] to promote
 bin/mi research run | traders import | ai status
 bin/mi sim open|close|summary|history  # paper ledger only
 bin/mi ui serve --open                 # dashboard at http://127.0.0.1:8765/
 ```
 
-`mi ui serve` binds to loopback only. Closing the browser or stopping the UI does **not**
-stop monitoring; that is the background service's job.
+`mi ui serve` binds to loopback only and refuses requests whose Host or Origin header is not
+a loopback address on its port (DNS-rebinding and cross-site protection). Closing the browser
+or stopping the UI does **not** stop monitoring; that is the background service's job.
 
 ## Background service and alerts (opt-in)
 
@@ -109,7 +112,10 @@ macOS 27.2.1). On that machine a full 50-asset tick took ~0.5 s of CPU and peak 
 ## Limitations
 
 - Signals are research records: uncalibrated probabilities are shown as such, STRONG labels
-  require an explicitly promoted, validated model; fixture models are never promoted.
+  require an explicitly promoted model AND a research gate declared by the approver at
+  promotion (no default thresholds); fixture models do not meet the promotion criteria.
+- Outcomes: `missing` means the endpoint bar is absent although later data exists; `expired`
+  means no data arrived at or after the endpoint within the grace period. Neither is scored.
 - Windows of evaluation are short on demo data; sparse segments are flagged SPARSE and must
   not be interpreted.
 - Calendars: US holidays are tabulated 2024–2027; XETR/XTKS use weekday approximations and
@@ -121,5 +127,5 @@ macOS 27.2.1). On that machine a full 50-asset tick took ~0.5 s of CPU and peak 
   `osascript`; actual banners depend on Notification Center settings.
 - No profitability or predictive-performance claim is made or implied anywhere.
 
-See `PROJECT_STATE.md` for the acceptance checklist and measured results, and `CLAUDE.md`
+See `info/PROJECT_STATE.md` for the acceptance checklist and measured results, and `CLAUDE.md`
 for the constraints the code must keep.

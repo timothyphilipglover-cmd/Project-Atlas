@@ -20,6 +20,7 @@ from ..clock import utc_iso
 from ..data.store import assess_freshness, load_series, preferred_provider
 from ..db.connection import write_transaction
 from ..registry import AssetKey
+from .candidates import record_candidates
 from .conventions import CONVENTION_VERSION, endpoint_session, horizon_unit, label
 from .decision import Gate, decide
 from .models import BASELINES, DEFAULT_MODEL_ID, Prediction, SeriesContext
@@ -37,13 +38,14 @@ class AnalysisSettings:
     screen_abs_roc20: float = 0.10
     screen_volume_z: float = 2.0
     candidate_queue_max: int = 10
+    candidate_history_max: int = 500
 
     @classmethod
     def from_config(cls, cfg) -> "AnalysisSettings":
         a = cfg.analysis
         return cls(tuple(range(a.horizon_min_days, a.horizon_max_days + 1)), a.neutral_return_band,
                    tuple(cfg.providers.enabled), cfg.data.stale_after_periods,
-                   a.screen_abs_roc20, a.screen_volume_z, a.candidate_queue_max)
+                   a.screen_abs_roc20, a.screen_volume_z, a.candidate_queue_max, a.candidate_history_max)
 
     def hash(self) -> str:
         return hashlib.sha256(json.dumps(self.__dict__, sort_keys=True, default=str).encode()).hexdigest()[:12]
@@ -148,14 +150,9 @@ def analyze(
             if reasons and bars:
                 screened.append((abs(table[-1]["roc20"] or 0), key.asset_id, reasons, bars[-1]))
         screened.sort(reverse=True)
-        for rank, (_, asset_id, reasons, bar) in enumerate(screened):
-            status = "queued" if rank < settings.candidate_queue_max else "dropped"
-            conn.execute(
-                "INSERT INTO research_candidates (run_id, asset_id, as_of, reasons, status, updated_at)"
-                " VALUES (?,?,?,?,?,?) ON CONFLICT (asset_id, as_of) DO NOTHING",
-                (run_id, asset_id, utc_iso(bar.observed_at), json.dumps(reasons), status, utc_iso(as_of)))
-            if status == "queued":
-                report.candidates.append(asset_id)
+        report.candidates = record_candidates(
+            conn, run_id, [(asset_id, reasons, utc_iso(bar.observed_at)) for _, asset_id, reasons, bar in screened],
+            as_of, settings.candidate_queue_max, settings.candidate_history_max)
         conn.execute("UPDATE analysis_runs SET forecasts=?, model_id=?, notes=? WHERE run_id=?",
                      (report.created, ",".join(sorted(models_used)) or "none",
                       json.dumps({"states": report.states}), run_id))

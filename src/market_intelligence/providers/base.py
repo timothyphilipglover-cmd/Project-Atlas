@@ -48,6 +48,18 @@ class MarketDataProvider(Protocol):
         """Daily bars with session_date in [start, end]. Keys: session_date (YYYY-MM-DD),
         open, high, low, close, volume, currency, adjustment."""
 
-    def latest(self, key: AssetKey, as_of: date) -> dict | None: ...
+    def latest(self, key: AssetKey, as_of: date) -> dict | None:
+        """The most recent bar with session_date <= as_of, in the history() row
+        format, or None.
+
+        Intentionally NOT used by ingestion or analysis (audit A7). Every current
+        adapter implements it as history()[-1] at the same request cost (Legend raises
+        ProviderUnavailable), and ingestion already fetches the latest completed
+        session incrementally through history(), validated like every other bar. A
+        separate call would add provider requests without adding information. It
+        stays in the contract for a future permitted provider with a cheaper or
+        intraday latest-observation endpoint; adopting it then needs the same
+        validation path and a measured saving. No such provider is configured.
+        """
 
     def metadata(self, key: AssetKey) -> dict: ...

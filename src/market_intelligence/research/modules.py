@@ -1,5 +1,12 @@
 """Independent research modules. Each returns one Evidence record; none can
-block the others, and unavailable sources say so instead of guessing."""
+block the others, and unavailable sources say so instead of guessing.
+
+As-of rule (audit A5): a module run for `as_of` sees only what was known then:
+bars with observed_at <= as_of (via data.store.load_series), from ONE provider
+per asset, and trader studies created at or before as_of. Results for a past
+as_of therefore do not change when later data arrives. Limitation: the peer set
+for market_context is the current active watchlist, not its historical membership.
+"""
 
 from __future__ import annotations
 
@@ -19,15 +26,15 @@ from .base import Evidence
 DEFAULT_MODULES = ("technical", "quantitative", "market_context", "news_event", "trader_pattern")
 
 
-def _series(conn, key, provider_order):
+def _series(conn, key, provider_order, as_of: datetime):
     provider = preferred_provider(conn, key.asset_id, provider_order)
     if provider is None:
         return None, []
-    return provider, load_series(conn, key.asset_id, provider)
+    return provider, load_series(conn, key.asset_id, provider, available_at=as_of)
 
 
 def technical(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
-    provider, bars = _series(conn, key, provider_order)
+    provider, bars = _series(conn, key, provider_order, as_of)
     base = dict(module="technical", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
                 provenance={"provider": provider, "bars": len(bars), "synthetic": any(b.is_synthetic for b in bars)})
     if len(bars) < 60:
@@ -47,7 +54,7 @@ def technical(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order
 
 
 def quantitative(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
-    provider, bars = _series(conn, key, provider_order)
+    provider, bars = _series(conn, key, provider_order, as_of)
     base = dict(module="quantitative", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
                 provenance={"provider": provider, "bars": len(bars)})
     if len(bars) < 120:
@@ -70,30 +77,28 @@ def quantitative(conn, key: AssetKey, as_of: datetime, horizon: int, provider_or
 
 def market_context(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
     base = dict(module="market_context", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
-                provenance={"peers": "same asset class, active watchlist"})
-    peers = [r[0] for r in conn.execute(
+                provenance={"peers": "same asset class, current active watchlist; bars known at as_of"})
+    peers = [AssetKey.from_id(r[0]) for r in conn.execute(
         "SELECT asset_id FROM assets WHERE status='active' AND asset_class=? AND asset_id<>?",
         (key.asset_class, key.asset_id))]
-    own = conn.execute("SELECT close FROM observations WHERE asset_id=? AND session_date=(SELECT max(session_date)"
-                       " FROM observations WHERE asset_id=?)", (key.asset_id, key.asset_id)).fetchone()
-    if own is None or not peers:
+
+    def ret20(k):
+        _, bars = _series(conn, k, provider_order, as_of)
+        return bars[-1].close / bars[-21].close - 1 if len(bars) >= 21 else None
+
+    if not peers:
         return Evidence(status="insufficient", note="no peer data in the same asset class", **base)
-    rets = {}
-    for pid in peers:
-        rows = conn.execute("SELECT close FROM observations WHERE asset_id=? ORDER BY session_date DESC LIMIT 21",
-                            (pid,)).fetchall()
-        if len(rows) == 21:
-            rets[pid] = rows[0][0] / rows[-1][0] - 1
-    own_rows = conn.execute("SELECT close FROM observations WHERE asset_id=? ORDER BY session_date DESC LIMIT 21",
-                            (key.asset_id,)).fetchall()
-    if len(own_rows) != 21 or not rets:
+    own_r = ret20(key)
+    if own_r is None:
+        return Evidence(status="insufficient", note="asset lacks 20-session history at as_of", **base)
+    rets = {p.asset_id: r for p in peers if (r := ret20(p)) is not None}
+    if not rets:
         return Evidence(status="insufficient", note="peers lack 20-session history", **base)
-    own_r = own_rows[0][0] / own_rows[-1][0] - 1
     rel = own_r - median(rets.values())
     d = "bullish" if rel > 0.02 else "bearish" if rel < -0.02 else "neutral"
     return Evidence(status="ok", direction=d,
                     evidence=[f"20-session return {own_r:+.2%} vs peer median {median(rets.values()):+.2%}"],
-                    counter_evidence=[] if abs(rel) < 0.05 else [],
+                    counter_evidence=[],
                     uncertainty=f"{len(rets)} peers; benchmark is the watchlist, not an index",
                     **base)
 
@@ -107,7 +112,7 @@ def news_event(conn, key: AssetKey, as_of: datetime, horizon: int, provider_orde
 
 def trader_pattern(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
     rows = conn.execute("SELECT trader_id, payload_json, feature_status FROM trader_studies"
-                        " ORDER BY created_at DESC LIMIT 20").fetchall()
+                        " WHERE created_at <= ? ORDER BY created_at DESC LIMIT 20", (utc_iso(as_of),)).fetchall()
     base = dict(module="trader_pattern", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
                 provenance={"trader_studies": len(rows)})
     if not rows:

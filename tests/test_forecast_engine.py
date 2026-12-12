@@ -169,6 +169,28 @@ def test_candidate_queue_is_bounded(seeded):
     assert "dropped" in statuses
 
 
+def test_candidate_queue_and_history_stay_bounded_across_runs(seeded):
+    """Audit A6: queued rows piled up across runs and history grew without limit."""
+    from datetime import timedelta
+
+    from market_intelligence.clock import utc_iso
+    from market_intelligence.data.store import load_series
+
+    s = settings(screen_abs_roc20=0.0, candidate_queue_max=1, candidate_history_max=4)
+    times = [NOW - timedelta(days=40 - 3 * k) for k in range(10)]
+    for t in times:
+        analyze(seeded, [AAPL, BTC], t, s)
+    rows = seeded.execute("SELECT * FROM research_candidates").fetchall()
+    assert len(rows) <= 4  # history capacity
+    assert [r["status"] for r in rows].count("queued") == 1  # live queue capacity, across runs
+    for key in (AAPL, BTC):  # every asset keeps its newest screening
+        newest = load_series(seeded, key.asset_id, "fixture", times[-1])[-1].observed_at
+        assert max(r["as_of"] for r in rows if r["asset_id"] == key.asset_id) == utc_iso(newest)
+    queued = [r for r in rows if r["status"] == "queued"][0]
+    assert queued["updated_at"] == utc_iso(times[-1])  # the live queue holds the latest screening
+    assert {r["status"] for r in rows} <= {"queued", "skipped", "dropped"}
+
+
 def test_models_are_scoped_to_class_and_horizon():
     """Out-of-scope models must not write competing abstentions that hide the active record."""
     from market_intelligence.forecasts.decision import Gate

@@ -36,6 +36,9 @@ neutral_return_band = 0.0
 screen_abs_roc20 = 0.10
 screen_volume_z = 2.0
 candidate_queue_max = 10
+# Rows of screening history kept. Pruning removes the oldest dropped/skipped rows
+# first and never removes the live queue or an asset's newest screening.
+candidate_history_max = 500
 
 [logging]
 level = "INFO"

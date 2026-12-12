@@ -265,3 +265,27 @@ def test_manual_import_records_provenance(repo, conn, tmp_path):
     assert prov["permitted_by_user"] is True
     obs = conn.execute("SELECT data_status, is_synthetic FROM observations").fetchone()
     assert tuple(obs) == ("historical", 0)
+
+
+def test_provider_latest_contract_matches_history(tmp_path):
+    """latest() is intentionally unused (audit A7: same cost as history(), no extra
+    information); this pins its contract so a future adopter can rely on it."""
+    from datetime import date as _date
+
+    from market_intelligence.providers import FixtureProvider, LegendProvider, ProviderUnavailable
+    from market_intelligence.providers.manual_csv import ManualCsvProvider
+    from market_intelligence.registry import AssetKey as _Key
+
+    key = _Key.parse("stock", "XNAS", "AAPL", "USD")
+    fx = FixtureProvider()
+    d = _date(2025, 3, 31)
+    hist = fx.history(key, _date(2025, 1, 1), d)
+    assert fx.latest(key, d) == hist[-1] and hist[-1]["session_date"] <= d.isoformat()
+    csv = tmp_path / "aapl.csv"
+    csv.write_text("date,open,high,low,close,volume\n2025-01-02,1,2,0.5,1.5,10\n2025-01-03,1.5,2,1,1.8,12\n")
+    manual = ManualCsvProvider(csv, key, "my file")
+    assert manual.latest(key, _date(2025, 1, 2))["close"] == manual.history(key, _date(2025, 1, 1),
+                                                                             _date(2025, 1, 2))[-1]["close"]
+    assert manual.latest(key, _date(2024, 12, 31)) is None
+    with pytest.raises(ProviderUnavailable):
+        LegendProvider().latest(key, d)

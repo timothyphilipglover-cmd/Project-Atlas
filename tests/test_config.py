@@ -88,3 +88,14 @@ def test_secret_filter_allows_budget_style_keys():
 
     for ok in ("max_tokens", "token_budget", "secretariat_name"):
         assert not SECRET_KEY.search(ok), ok
+
+
+def test_candidate_history_capacity_is_configurable_and_validated(tmp_path):
+    assert Config.defaults().analysis.candidate_history_max == 500
+    assert Config.load(EXAMPLE).analysis.candidate_history_max == 500
+    ok = Config.load(write(tmp_path, "[analysis]\ncandidate_history_max = 200\n"))
+    assert ok.analysis.candidate_history_max == 200
+    for bad in ("candidate_history_max = 5", "candidate_history_max = 200000",
+                "candidate_queue_max = 50\ncandidate_history_max = 49"):
+        with pytest.raises(ConfigError, match="candidate_history_max"):
+            Config.load(write(tmp_path, f"[analysis]\n{bad}\n"))

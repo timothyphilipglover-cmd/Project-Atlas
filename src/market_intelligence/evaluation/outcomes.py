@@ -1,9 +1,16 @@
 """Outcome evaluator: resolve immutable forecasts at their recorded horizon.
 
-Rules: only the bar at the recorded endpoint session counts (never a neighbour);
-stale/missing endpoints stay unresolved until a grace period then become
-"missing"; triggered invalidation conditions resolve as "invalidated"; abstained
-forecasts are recorded as "abstained" so coverage is honest. Outcomes are
+Rules (statuses never overlap; only "resolved" is ever scored):
+- abstained: the model abstained; counted in coverage, not accuracy.
+- invalidated: a recorded invalidation condition triggered before the endpoint.
+- resolved: the bar at the recorded endpoint session exists (never a neighbour).
+- pending (no outcome yet): the endpoint bar is absent and the grace period of
+  MISSING_GRACE_SESSIONS sessions after the endpoint has not elapsed.
+- missing: after grace the endpoint bar is absent, but the forecast's source has
+  later bars: a gap in the data.
+- expired: after grace the source has no bar at or after the endpoint at all (the
+  asset was removed, the feed stopped). The forecast closes unscored.
+A bar that arrives after a forecast was closed does not reopen it. Outcomes are
 inserted once and never updated.
 """
 
@@ -26,6 +33,7 @@ class OutcomeReport:
     missing: int = 0
     invalidated: int = 0
     abstained: int = 0
+    expired: int = 0
     pending: int = 0
     errors: list = field(default_factory=list)
 
@@ -84,10 +92,17 @@ def _evaluate(conn, f: ForecastView, now: datetime) -> dict | None:
     end_bar = next((b for b in bars if b["session_date"] == endpoint.isoformat()), None)
     if end_bar is None:
         grace_end = cal.add_sessions(endpoint, MISSING_GRACE_SESSIONS)
-        if now >= cal.session_close_utc(grace_end):
+        if now < cal.session_close_utc(grace_end):
+            return None
+        later = conn.execute(
+            "SELECT min(session_date) FROM observations WHERE asset_id=? AND provider=? AND session_date > ?"
+            " AND observed_at <= ?", (f["asset_id"], provider, endpoint.isoformat(), utc_iso(now))).fetchone()[0]
+        if later is not None:
             return {"forecast_id": fid, "status": "missing", "evaluated_at": utc_iso(now),
-                    "note": f"no bar at endpoint session {endpoint} after grace"}
-        return None
+                    "note": f"no bar at endpoint session {endpoint}; {provider} has data from {later} (gap)"}
+        return {"forecast_id": fid, "status": "expired", "evaluated_at": utc_iso(now),
+                "note": f"no observation from {provider} at or after endpoint session {endpoint} by the end of "
+                        f"the {MISSING_GRACE_SESSIONS}-session grace period; closed unscored"}
     ret = end_bar["close"] / f["reference_price"] - 1
     realized = direction_of(ret, f["neutral_band"])
     predicted = f["predicted_direction"]
@@ -125,6 +140,23 @@ def summarise(conn, model_role: str = "active") -> OutcomeSummary:
         key = f"{r['predicted_direction']}->{r['realized_direction'] or '-'}"
         s.by_direction[key] = s.by_direction.get(key, 0) + r["n"]
     return s
+
+
+def accuracy_by_segment(conn) -> list[dict]:
+    """Directional accuracy of RESOLVED outcomes per (asset class, horizon, model).
+    Missing, expired, invalidated and abstained records are reported by `summarise`."""
+    from .metrics import Scored, score
+
+    rows = conn.execute(
+        "SELECT f.asset_class, f.horizon, f.model_id, f.predicted_direction, o.realized_direction,"
+        " f.probability_up FROM forecasts f JOIN forecast_outcomes o ON o.forecast_id=f.forecast_id"
+        " WHERE o.status='resolved'").fetchall()
+    groups: dict = {}
+    for r in rows:
+        groups.setdefault((r["asset_class"], r["horizon"], r["model_id"]), []).append(
+            Scored(r["predicted_direction"], r["realized_direction"], r["probability_up"]))
+    return [{"asset_class": cls, "horizon": h, "model": model, "report": score(preds)}
+            for (cls, h, model), preds in sorted(groups.items())]
 
 
 def stale_unresolved(conn, now: datetime) -> int:

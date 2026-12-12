@@ -245,12 +245,12 @@ def test_wrong_prediction_and_neutral_separately(seeded):
     assert conn.execute("SELECT is_correct FROM forecast_outcomes").fetchone()[0] == 0
 
 
-def test_abstained_missing_and_invalidated(seeded):
+def test_abstained_expired_and_invalidated(seeded):
     conn = seeded
     bars = load_series(conn, AAPL.asset_id, "fixture")
     ref, s1 = bars[100], bars[101]
     _forecast(conn, AAPL.asset_id, str(ref.session_date), str(s1.session_date), "abstain")
-    # Endpoint bar absent: far-future endpoint + late evaluation
+    # Data stops before the endpoint (no bar at or after it): expired after grace
     _forecast(conn, MSFT.asset_id, str(bars[100].session_date), "2026-01-05")
     # Invalidation level that the next bar crosses
     lvl = min(s1.close, ref.close) * 0.999 if s1.close < ref.close else max(s1.close, ref.close) * 1.001
@@ -258,11 +258,40 @@ def test_abstained_missing_and_invalidated(seeded):
     _forecast(conn, BTC.asset_id, str(load_series(conn, BTC.asset_id, "fixture")[100].session_date),
               str(load_series(conn, BTC.asset_id, "fixture")[101].session_date),
               invalidation=[{"type": kind, "level": lvl}])
-    resolve_due(conn, datetime(2026, 2, 1, tzinfo=timezone.utc))
+    rep = resolve_due(conn, datetime(2026, 2, 1, tzinfo=timezone.utc))
+    assert (rep.abstained, rep.expired, rep.invalidated, rep.missing, rep.resolved) == (1, 1, 1, 0, 0)
     statuses = {r[0] for r in conn.execute("SELECT status FROM forecast_outcomes")}
-    assert statuses == {"abstained", "missing", "invalidated"}
+    assert statuses == {"abstained", "expired", "invalidated"}
     s = summarise(conn)
-    assert s.by_status == {"abstained": 1, "missing": 1, "invalidated": 1}
+    assert s.by_status == {"abstained": 1, "expired": 1, "invalidated": 1}
+    row = conn.execute("SELECT * FROM forecast_outcomes WHERE status='expired'").fetchone()
+    assert row["is_correct"] is None and row["realized_direction"] is None and "no observation" in row["note"]
+
+
+def test_missing_means_a_gap_while_later_data_exists(seeded):
+    conn = seeded
+    bars = load_series(conn, AAPL.asset_id, "fixture")
+    saturday = next(bars[i].session_date + timedelta(days=1) for i in range(100, 120)
+                    if bars[i].session_date.weekday() == 4)
+    # endpoint on a date with no stored bar, but the source has bars after it
+    _forecast(conn, AAPL.asset_id, str(bars[100].session_date), str(saturday))
+    rep = resolve_due(conn, NOW)
+    assert (rep.missing, rep.expired) == (1, 0)
+    assert conn.execute("SELECT status FROM forecast_outcomes").fetchone()[0] == "missing"
+
+
+def test_expiry_waits_for_the_grace_period(seeded):
+    conn = seeded
+    bars = load_series(conn, AAPL.asset_id, "fixture")
+    from market_intelligence.calendars import calendar_for
+
+    cal = calendar_for("stock", "XNAS")
+    endpoint = cal.add_sessions(bars[-1].session_date, 1)
+    _forecast(conn, AAPL.asset_id, str(bars[-1].session_date), str(endpoint))
+    inside = cal.session_close_utc(cal.add_sessions(endpoint, 2))
+    after = cal.session_close_utc(cal.add_sessions(endpoint, 3))
+    assert resolve_due(conn, inside).pending == 1
+    assert resolve_due(conn, after).expired == 1
 
 
 def test_missing_endpoint_inside_grace_stays_pending(seeded):
@@ -368,25 +397,88 @@ def test_reruns_with_different_fold_settings_get_distinct_run_ids(seeded):
     assert len({a.run_id, b.run_id, c.run_id}) == 3 and len({a.registered, b.registered, c.registered}) == 3
 
 
-def passing(metrics, **over):
-    """Fabricated metrics that satisfy every declared criterion (mechanics tests only)."""
-    good = dict(improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400,
-                train_samples=400, calibrated=True)
-    return {**metrics, **good, **over}
+PASSING = dict(improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400, train_samples=400,
+               calibrated=True)
 
 
-def test_every_declared_criterion_is_enforced(seeded):
+def fabricated_run(conn, spec: dict, version: str, asset_class="stock", horizon=1, criteria=None, **over):
+    """TEST FIXTURE ONLY: write an evaluation run whose STORED metrics satisfy every
+    declared criterion, and register a candidate that cites it. Production code has
+    no way to do this; promotion mechanics tests need a passing run and the fixture
+    data (honestly) never produces one."""
+    run_id = f"ev_test_{version}"
+    metrics = dict(PASSING, **over)
+    conn.execute(
+        "INSERT INTO evaluation_runs (run_id, created_at, kind, manifest_json, criteria_json, model_id,"
+        " model_version, horizon, asset_class, samples, status, metrics_json, comparisons_json)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (run_id, "2025-06-30T23:00:00+00:00", "historical", json.dumps({"note": "TEST FIXTURE: fabricated"}),
+         json.dumps(criteria or PROMOTION_CRITERIA), f"logistic_{asset_class}", version, horizon, asset_class, 800,
+         "ok", json.dumps(metrics), "{}"))
+    register_candidate(conn, f"logistic_{asset_class}", version,
+                       dict(spec, asset_class=asset_class, horizon=horizon, evaluation_run=run_id))
+    return run_id
+
+
+@pytest.fixture
+def real_spec(seeded):
     res = run_evaluation(seeded, "stock", 1, NOW)
-    model_id, version = "logistic_stock", res.registered
-    with pytest.raises(ValueError, match="train samples"):
-        promote(seeded, model_id, version, "tim", passing(res.metrics, train_samples=10), res.run_id)
+    assert res.status == "ok", res.note
+    spec = json.loads(seeded.execute("SELECT spec_json FROM model_registry WHERE version=?",
+                                     (res.registered,)).fetchone()[0])
+    return res, spec
+
+
+def active(conn) -> dict:
+    return {r["version"]: r["gate_json"] for r in conn.execute("SELECT * FROM model_registry WHERE status='active'")}
+
+
+def test_promotion_reloads_metrics_from_the_stored_run_and_takes_none_from_the_caller(real_spec, seeded):
+    res, _ = real_spec
+    stored = json.loads(seeded.execute("SELECT metrics_json FROM evaluation_runs WHERE run_id=?",
+                                       (res.run_id,)).fetchone()[0])
+    assert stored == json.loads(json.dumps(res.metrics))
+    with pytest.raises(TypeError):
+        promote(seeded, "logistic_stock", res.registered, "tim", dict(res.metrics, **PASSING), res.run_id)
+    # the real (fixture) run does not beat the best baseline by the declared margin
+    with pytest.raises(ValueError, match="criteria not met.*improvement"):
+        promote(seeded, "logistic_stock", res.registered, "tim")
+
+
+def test_stored_evaluation_results_are_write_once(real_spec, seeded):
+    res, _ = real_spec
+    for sql in ("UPDATE evaluation_runs SET metrics_json='{}' WHERE run_id=?",
+                "UPDATE evaluation_runs SET criteria_json='{}' WHERE run_id=?",
+                "UPDATE evaluation_runs SET status='running' WHERE run_id=?"):
+        with pytest.raises(sqlite3.IntegrityError, match="write-once"):
+            seeded.execute(sql, (res.run_id,))
+
+
+def test_a_run_vouches_only_for_the_model_it_evaluated(real_spec, seeded):
+    res, spec = real_spec
+    register_candidate(seeded, "logistic_stock", "copy", spec, cues={"metrics": dict(res.metrics, **PASSING)})
+    with pytest.raises(ValueError, match="evaluated logistic_stock@"):
+        promote(seeded, "logistic_stock", "copy", "tim")
+
+
+def test_every_declared_criterion_is_enforced(real_spec, seeded):
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "few-train", train_samples=10)
+    fabricated_run(seeded, spec, "uncalibrated", calibrated=False)
+    fabricated_run(seeded, spec, "odd-criteria", criteria=dict(PROMOTION_CRITERIA, max_drawdown=0.1))
+    register_candidate(seeded, "logistic_stock", "orphan", dict(spec, evaluation_run="no-such-run"))
+    with pytest.raises(ValueError, match="train samples 10 < 300"):
+        promote(seeded, "logistic_stock", "few-train", "tim")
     with pytest.raises(ValueError, match="not calibrated"):
-        promote(seeded, model_id, version, "tim", passing(res.metrics, calibrated=False), res.run_id)
+        promote(seeded, "logistic_stock", "uncalibrated", "tim")
+    with pytest.raises(ValueError, match="max_drawdown.*not enforced"):
+        promote(seeded, "logistic_stock", "odd-criteria", "tim")
     with pytest.raises(ValueError, match="unknown evaluation run"):
-        promote(seeded, model_id, version, "tim", passing(res.metrics), "no-such-run")
+        promote(seeded, "logistic_stock", "orphan", "tim")
+    assert seeded.execute("SELECT count(*) FROM model_promotions").fetchone()[0] == 0
 
 
-def test_cli_promotion_records_the_true_evaluation_run(tmp_path, capsys):
+def test_cli_promotion_ignores_fabricated_registry_notes(tmp_path, capsys):
     from market_intelligence.cli import main
     from market_intelligence.db import connect, migrate_database
     from market_intelligence.paths import db_path
@@ -403,12 +495,16 @@ def test_cli_promotion_records_the_true_evaluation_run(tmp_path, capsys):
     res = run_evaluation(conn, "stock", 1, NOW)
     spec = json.loads(conn.execute("SELECT spec_json FROM model_registry WHERE version=?",
                                    (res.registered,)).fetchone()[0])
-    register_candidate(conn, "logistic_stock", "approved-copy", spec, cues={"metrics": passing(res.metrics)})
+    # the audit A3 hole: notes claiming passing metrics used to be promoted on trust
+    register_candidate(conn, "logistic_stock", "approved-copy", spec,
+                       cues={"metrics": dict(res.metrics, **PASSING)})
     conn.close()
-    assert main(["--data-dir", str(d), "models", "promote", "logistic_stock", "approved-copy",
-                 "--approve", "--approved-by", "tester"]) == 0
+    for version in ("approved-copy", res.registered):
+        assert main(["--data-dir", str(d), "models", "promote", "logistic_stock", version,
+                     "--approve", "--approved-by", "tester"]) == 5
+        assert "criteria not met" in capsys.readouterr().err
     conn = connect(db_path(d))
-    assert conn.execute("SELECT evaluation_run_id FROM model_promotions").fetchone()[0] == res.run_id
+    assert conn.execute("SELECT count(*) FROM model_promotions").fetchone()[0] == 0
     conn.close()
 
 
@@ -419,47 +515,88 @@ def test_candidate_never_auto_promotes(seeded):
     assert seeded.execute("SELECT count(*) FROM model_promotions").fetchone()[0] == 0
 
 
-def test_promotion_requires_approver_and_criteria(seeded):
-    res = run_evaluation(seeded, "stock", 1, NOW)
-    model_id, version = "logistic_stock", res.registered
+def test_promotion_requires_an_explicit_approver(real_spec, seeded):
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "v1")
     with pytest.raises(ValueError, match="explicit human approver"):
-        promote(seeded, model_id, version, "auto", res.metrics, res.run_id)
-    weak = dict(res.metrics, improvement=-0.5)
-    with pytest.raises(ValueError, match="criteria not met"):
-        promote(seeded, model_id, version, "tim", weak, res.run_id)
-    good = passing(res.metrics)
-    out = promote(seeded, model_id, version, "tim", good, res.run_id)
-    assert out["approved_by"] == "tim"
-    row = seeded.execute("SELECT status, gate_json FROM model_registry").fetchone()
-    assert row["status"] == "active" and json.loads(row["gate_json"])["min_probability"] <= 0.6
+        promote(seeded, "logistic_stock", "v1", "auto")
+    out = promote(seeded, "logistic_stock", "v1", "tim")
+    assert out["approved_by"] == "tim" and active(seeded) == {"v1": None}
+    promo = seeded.execute("SELECT * FROM model_promotions").fetchone()
+    assert promo["evaluation_run_id"] == "ev_test_v1"
+    assert json.loads(promo["metrics_json"]) == PASSING  # what the run stored, not what anyone passed
 
 
-def test_versions_preserved_and_rollback(seeded):
-    res = run_evaluation(seeded, "stock", 1, NOW)
-    good = passing(res.metrics)
-    promote(seeded, "logistic_stock", res.registered, "tim", good, res.run_id)
-    register_candidate(seeded, "logistic_stock", "v2", {"model": {}, "horizon": 1})
-    promote(seeded, "logistic_stock", "v2", "tim", good, res.run_id)
-    versions = dict(seeded.execute("SELECT version, status FROM model_registry").fetchall())
-    assert versions[res.registered] == "retired" and versions["v2"] == "active"
-    out = rollback(seeded, "logistic_stock", res.registered, "calibration drift")
-    assert out["active_version"] == res.registered
-    assert seeded.execute("SELECT count(*) FROM model_registry WHERE version=?", (res.registered,)).fetchone()[0] == 1
-    promo = seeded.execute("SELECT revoked_at, revoked_reason FROM model_promotions ORDER BY id DESC LIMIT 1").fetchone()
-    assert promo["revoked_at"] and promo["revoked_reason"] == "calibration drift"
+def test_promotion_retires_only_models_of_the_same_class_and_horizon(real_spec, seeded):
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "s1-a")
+    fabricated_run(seeded, spec, "s5", horizon=5)
+    fabricated_run(seeded, spec, "c1", asset_class="crypto")
+    fabricated_run(seeded, spec, "s1-b")
+    for v in ("s1-a", "s5", "c1"):
+        promote(seeded, f"logistic_{'crypto' if v == 'c1' else 'stock'}", v, "tim")
+    assert set(active(seeded)) == {"s1-a", "s5", "c1"}
+    promote(seeded, "logistic_stock", "s1-b", "tim")
+    assert set(active(seeded)) == {"s1-b", "s5", "c1"}
+    last = seeded.execute("SELECT * FROM model_promotions ORDER BY id DESC LIMIT 1").fetchone()
+    assert (last["previous_model_id"], last["previous_version"]) == ("logistic_stock", "s1-a")
 
 
-def test_engine_uses_promoted_model_with_calibrated_probabilities(seeded):
-    res = run_evaluation(seeded, "stock", 1, NOW)
-    with pytest.raises(ValueError):
-        promote(seeded, "logistic_stock", res.registered, "tim", res.metrics, res.run_id)
-    good = passing(res.metrics)
-    promote(seeded, "logistic_stock", res.registered, "tim", good, res.run_id)
+def test_gate_comes_from_the_registered_gate_json(real_spec, seeded):
+    from market_intelligence.evaluation.registry import active_models
+
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "gated")
+    fabricated_run(seeded, spec, "ungated", horizon=2)
+    with pytest.raises(ValueError, match="min_probability"):
+        promote(seeded, "logistic_stock", "gated", "tim", gate={"min_probability": 0.4, "min_supporting_groups": 2})
+    with pytest.raises(ValueError, match="gate"):
+        promote(seeded, "logistic_stock", "gated", "tim", gate={"min_probability": 0.6})
+    promote(seeded, "logistic_stock", "gated", "tim", gate={"min_probability": 0.62, "min_supporting_groups": 3})
+    promote(seeded, "logistic_stock", "ungated", "tim")
+    gates = {m.version: g for m, g, role in active_models(seeded, include_shadow=False)}
+    assert (gates["gated"].validated, gates["gated"].min_probability, gates["gated"].min_supporting_groups) == \
+        (True, 0.62, 3)
+    assert gates["ungated"].validated is False  # no declared gate: strong states stay disabled
+    promo = seeded.execute("SELECT criteria_json FROM model_promotions WHERE version='gated'").fetchone()[0]
+    assert json.loads(promo)["gate"] == {"min_probability": 0.62, "min_supporting_groups": 3}
+    # a malformed or unknown-key gate fails closed instead of falling back to invented numbers
+    for bad in ('{"type": "ridge", "min_probability": 0.55, "min_supporting_groups": 2}', "not json"):
+        seeded.execute("UPDATE model_registry SET gate_json=? WHERE version='gated'", (bad,))
+        gates = {m.version: g for m, g, role in active_models(seeded, include_shadow=False)}
+        assert gates["gated"].validated is False
+
+
+def test_rollback_is_scoped_revokes_the_right_promotion_and_keeps_history(real_spec, seeded):
+    _, spec = real_spec
+    for v, h in (("a", 1), ("b", 1), ("h5", 5)):
+        fabricated_run(seeded, spec, v, horizon=h)
+    gate = {"min_probability": 0.6, "min_supporting_groups": 2}
+    promote(seeded, "logistic_stock", "a", "tim", gate=gate)
+    promote(seeded, "logistic_stock", "h5", "tim")
+    promote(seeded, "logistic_stock", "b", "tim")
+    assert set(active(seeded)) == {"b", "h5"}
+    out = rollback(seeded, "logistic_stock", "a", "calibration drift")
+    assert out["active_version"] == "a"
+    assert active(seeded) == {"a": json.dumps(gate), "h5": None}  # its own recorded gate comes back
+    promos = {r["version"]: r for r in seeded.execute("SELECT * FROM model_promotions")}
+    assert promos["b"]["revoked_reason"] == "calibration drift" and promos["b"]["revoked_at"]
+    assert promos["h5"]["revoked_at"] is None and promos["a"]["revoked_at"] is None
+    assert seeded.execute("SELECT count(*) FROM model_registry").fetchone()[0] == 4  # versions preserved
+    fabricated_run(seeded, spec, "never")
+    with pytest.raises(ValueError, match="never promoted"):
+        rollback(seeded, "logistic_stock", "never", "try to bypass review")
+
+
+def test_engine_uses_promoted_model_with_calibrated_probabilities(real_spec, seeded):
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "eng")
+    promote(seeded, "logistic_stock", "eng", "tim", gate={"min_probability": 0.6, "min_supporting_groups": 2})
     analyze(seeded, [AAPL], datetime(2025, 7, 1, 23, tzinfo=timezone.utc), AnalysisSettings())
     rows = [r for r in latest_forecasts(seeded, AAPL.asset_id) if r["model_role"] == "active"]
     assert len(rows) == 5  # exactly one active record per horizon
     h1 = [r for r in rows if r["horizon"] == 1][0]
-    assert h1["model_id"] == "logistic_v1"
+    assert h1["model_id"] == "logistic_v1" and h1["model_version"] == "eng"
     assert h1["probability_status"] in ("calibrated", "not_calibrated")
     # the model is scoped to its horizon: other horizons fall back to the transparent baseline
     # instead of writing competing abstentions
@@ -469,9 +606,6 @@ def test_engine_uses_promoted_model_with_calibrated_probabilities(seeded):
 
 def test_shadow_forecasts_are_recorded_separately(seeded):
     run_evaluation(seeded, "stock", 1, NOW)
-    with pytest.raises(ValueError):
-        promote(seeded, "logistic_stock", seeded.execute("SELECT version FROM model_registry").fetchone()[0],
-                "tim", {"test_samples": 0}, "x")
     analyze(seeded, [AAPL], NOW, AnalysisSettings())
     roles = {r[0] for r in seeded.execute("SELECT DISTINCT model_role FROM forecasts")}
     assert "shadow" in roles  # candidate runs in shadow without touching active states
@@ -486,3 +620,17 @@ def test_build_samples_uses_only_resolved_labels(seeded):
     bars = load_series(seeded, AAPL.asset_id, "fixture")
     assert samples[-1].key[1] == str(bars[-3].session_date)  # last label needs +2 sessions
     assert all(s.label in ("up", "down", "neutral") for s in samples)
+
+
+def test_cli_promote_preview_validates_the_declared_gate(real_spec, seeded, tmp_path, capsys):
+    from market_intelligence.cli import main
+    from market_intelligence.paths import db_path
+
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "preview")
+    d = tmp_path / "copy"
+    d.mkdir()
+    seeded.execute(f"VACUUM INTO '{db_path(d)}'")
+    assert main(["--data-dir", str(d), "models", "promote", "logistic_stock", "preview",
+                 "--gate-min-probability", "0.4", "--gate-min-groups", "2"]) == 3
+    assert "Blocking: gate min_probability" in capsys.readouterr().err

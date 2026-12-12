@@ -1,6 +1,6 @@
 # PROJECT_STATE — Market Intelligence
 
-_Last updated: 2026-12-12 · Milestone 1 (Prompt 01: Foundation) complete · uncommitted_
+_Last updated: 2026-12-12 · audit remediation (A2, A3, A5–A9, UI SQL) · uncommitted_
 
 ## Requirements in scope (spec §02–§05, §21–§23)
 - Research/paper only; no execution pathways of any kind.
@@ -331,7 +331,7 @@ Legend: PASS = verified by observed test or command output · PARTIAL · NOT TES
 | Data | No duplicate records | PASS | unique constraints, conflict detection, alert dedupe tests |
 | Data | Offline fixtures | PASS | whole suite + demo run offline |
 | Forecasts | Separate 1–5 day records | PASS | e2e: 15 records = 3 assets × 5 horizons |
-| Forecasts | Reproducible as-of inputs, no leakage | PARTIAL | forecast features: `test_no_lookahead_features_identical_with_future_data`; evaluation splits fixed after audit A1 (time-purged); research modules still ignore `as_of` (A5) |
+| Forecasts | Reproducible as-of inputs, no leakage | PASS (after audit fixes) | `test_no_lookahead_features_identical_with_future_data`; time-purged splits (A1); `test_historical_research_ignores_everything_recorded_after_as_of` (A5) |
 | Forecasts | No fabricated confidence; explicit abstentions | PASS | e2e asserts `probability_up` is NULL unless calibrated; no STRONG without a gate |
 | Forecasts | Immutable forecasts and outcomes | PASS | trigger tests (UPDATE/DELETE abort) in e2e |
 | Learning | Chronological evaluation, leakage tests | PASS (after audit fix) | `test_harness_folds_never_leak_labels_across_pooled_mixed_venue_assets` (was FAIL: row-based purge, A1) |
@@ -433,7 +433,7 @@ Fixed defects A1, A3 (scope below) and A4. Crypto h3 also checked: 3 folds, gap 
   comparison, criterion enforcement, the unknown-run check, the true run id via the CLI,
   and distinct run ids when folds, embargo or band change (they collided before).
 
-### Still open from the audit (not addressed here)
+### Still open from the audit at that point (resolved in the next section)
 - A2: the gate is hardcoded (0.55 / 2) in `registry.promote` and `active_models`, and
   `gate_json` is ignored.
 - A3 (rest): `promote()` retires active models of every class, and it still trusts
@@ -443,3 +443,122 @@ Fixed defects A1, A3 (scope below) and A4. Crypto h3 also checked: 3 folds, gap 
   A8: no `expired` forecast status. A9: no Host/Origin check in `ui/server.py`.
 - Debt: the UI issues SQL directly, contrary to the module boundary in CLAUDE.md.
 
+
+---
+
+## Audit remediation — A2, A3, A5–A9 and UI SQL (2026-12-12, uncommitted)
+Every item was written test-first; each new test was observed failing for the intended
+reason before the fix (exception: the A7 contract test, which pins existing behaviour).
+
+**A2 — gate thresholds.** The hardcoded `Gate(True, 0.55, 2)` in `active_models` and the
+default `gate_json` in `promote` are gone. The gate comes only from `gate_json`, which the
+approver declares at promotion (`--gate-min-probability P --gate-min-groups N`, validated:
+0.5 < P < 1, 1 ≤ N ≤ 10, exactly those two keys). There is no default number: without a
+declared gate, or with a malformed or unknown-key gate, the model is active and the gate is
+closed, so no STRONG states. `decide()` enforces both thresholds (checked). The gate is
+also recorded in the promotion's `criteria_json`. Every declared promotion criterion is
+enforced; a criterion this code does not know, or a missing one, blocks promotion.
+
+**A3 — promotion and rollback.**
+- `promote(conn, model_id, version, approved_by, gate=None)` no longer accepts metrics.
+  `promotion_review()` reloads everything from the database: the run named in the model
+  spec, its predeclared `criteria_json` and its stored `metrics_json`. The run must have
+  status `ok`, must have evaluated exactly this `model_id@version`, and must match the
+  model's class and horizon. The CLI dry run shows the same review.
+- Migration `0009_promotion_integrity`: `evaluation_runs.metrics_json`/`comparisons_json`
+  (written once by the harness), a write-once trigger (a finished run, its criteria and its
+  manifest cannot change), and `one_active_per_scope` (unique per spec asset class and
+  horizon) replacing `one_active_per_model`. That old index allowed only one active
+  `logistic_stock` model across all horizons.
+- Promotion and rollback retire only models in the same (class, horizon) scope. Rollback
+  revokes only the displaced model's open promotion, restores the target's recorded gate,
+  and refuses a version that was never promoted (it would have bypassed review).
+- Behaviour change: runs created before 0009 have no stored metrics, so their candidates
+  cannot be promoted; re-run the evaluation.
+
+**A5 — research look-ahead.** `technical`, `quantitative` and `market_context` read bars via
+`load_series(..., available_at=as_of)` from one provider per asset. `market_context` used
+raw SQL with no as-of or provider filter, so it also stitched providers. `trader_pattern`
+uses only studies with `created_at <= as_of`. Regression: research at 2025-03-31 is
+identical before and after three more months of own and peer bars plus a later trader
+study, and the later data does change research at the later time.
+
+**A6 — research candidates.** `forecasts/candidates.py`: live queue ≤ `candidate_queue_max`
+across runs (a newer screening of an asset marks its older queued row `skipped`; overflow
+becomes `dropped`); history ≤ new `analysis.candidate_history_max` (default 500, 50–100000,
+≥ queue max; in the dataclass and `config.example.toml`). Pruning deletes `dropped`, then
+`skipped`, then `done`, oldest first, and never the live queue or an asset's newest row.
+
+**A7 — `provider.latest()`.** Kept intentionally unused, documented on the contract
+(`providers/base.py`) and at the ingest call. Every adapter implements it as `history()[-1]`
+at the same request cost, so calling it would add requests without information. A contract
+test pins its behaviour for fixture, manual CSV and Legend (unavailable). No provider added.
+
+**A8 — expired outcomes.** Migration `0010_outcome_expired` rebuilds `forecast_outcomes`
+(rows copied, immutability triggers recreated, plus a CHECK that only `resolved` may carry
+`is_correct`/`realized_direction`). Rules, which never overlap: after the grace period of
+`MISSING_GRACE_SESSIONS` sessions, an absent endpoint bar is `missing` if the source has
+later bars (a gap), and `expired` if it has none at or after the endpoint (the data
+stopped). Neither is scored, and neither reopens. Reported separately in `OutcomeReport`,
+`summarise`, `mi outcomes`, `mi accuracy` and the dashboard accuracy page.
+
+**A9 — dashboard Host/Origin.** Every request needs `Host` = 127.0.0.1, localhost or [::1]
+on the server's own port (no Host → 403), which defeats DNS rebinding before the page and
+its action token are served. Any request carrying `Origin` must come from those origins.
+Live check on a temp data dir: loopback GET 200; `Host: evil.example:8765` 403;
+cross-origin POST 403.
+
+**Architecture — no SQL in `ui/`.** Pages now call owner-module functions:
+`AssetRepository.list/get`, `data.store.latest_bar` (one provider, as-of; the overview
+previously took the newest row across providers), `alerts.engine.alert_counts`,
+`evaluation.outcomes.accuracy_by_segment` (also used by `mi accuracy`) and `summarise`,
+`evaluation.harness.recent_runs`, `ledger.equity_curve/closed_positions`,
+`traders.recent_imports/recent_studies`, and the new `service/preferences.py`
+(`app_settings`, values validated against fixed choices). Enforced by a source-scan test.
+
+**Migration rehearsal.** 0009 and 0010 were applied to a copy of the real DB (made with
+`VACUUM INTO` over a read-only connection): `applied: 0009, 0010`, `integrity_check` ok, and
+the real file's hash was unchanged. That DB holds no outcomes, runs or models yet, so the
+row-copy path is proven by `test_expired_outcome_migration_keeps_rows_and_immutability`.
+
+**Process note.** I stopped my own earlier dashboard process (`bin/mi ui serve`, started in
+this session against the real data dir) before adding migrations, because the dashboard
+migrates on every request. The real DB was confirmed still at 0008. It will move to 0010
+the next time `bin/mi` runs against it.
+
+### Tests
+Full suite: `299 passed in 17.35s` (`.venv/bin/python -m pytest -o addopts="" -q`), was 283.
+Per file: analytics 14 · calendars 6 · cli 11 · config 31 · data 33 · e2e 5 · evaluation 42
+· forecast_engine 13 · logging 6 · migrations 12 · portfolio_ui 17 · repository 44 ·
+research 30 · security 13 · service 22.
+New tests:
+- evaluation: stored metrics reloaded and caller metrics rejected; write-once runs; a run
+  vouches only for its own model; every declared criterion enforced, including unknown
+  criteria; CLI refuses fabricated notes; same-scope retirement; gate from `gate_json`,
+  failing closed; scoped rollback; missing vs expired; expiry waits for grace; the CLI
+  preview validates the declared gate (checked by mutation: fails without the fix).
+- migrations: 0010 keeps rows and immutability.
+- research: no look-ahead. config: history capacity. engine: bounded queue and history.
+- data: `latest()` contract. UI: foreign Host and cross-origin POST. security: no SQL in `ui/`.
+
+Changed expectations (by design):
+- `test_abstained_missing_and_invalidated` is now `..._expired_...`: a far-future
+  endpoint with no later data is `expired`, not `missing`.
+- The CLI promotion test is inverted: fabricated notes must be refused.
+- Promotion mechanics tests use a labelled TEST FIXTURE run with fabricated stored
+  metrics, because fixture data never passes the criteria.
+
+### Remaining limitations
+- `market_context` peers are the current active watchlist, not historical membership.
+- The recorded `data_stale` invalidation condition is still not evaluated by the resolver
+  (pre-existing, found while doing A8).
+- No procedure derives or validates gate thresholds from evaluation data. Strong states
+  need an approver-declared gate.
+- Promotion trusts the local database: anyone who can write to the SQLite file can
+  fabricate a run, as the test fixture does. This is the local single-user threat model.
+- Nothing consumes the research-candidate queue (nothing marks `done`). It is now bounded.
+- Requests without `Origin` (non-browser clients) are allowed; the action token is still
+  required for POST. HTTP/1.0 clients that omit `Host` are refused.
+- `scripts/bench.py` was not re-run. Its `research_candidates` 21 predates the bound.
+- `PROJECT_STATE.md` and both `.docx` files now live in `info/`; CLAUDE.md and README.md
+  point there.

@@ -173,3 +173,16 @@ def test_osascript_argv_roundtrip_handles_unicode_and_quotes():
                           capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == f"Market Intelligence — STRONG_BUY|{HOSTILE}"
+
+
+def test_ui_layer_issues_no_sql():
+    """CLAUDE.md module boundary: the UI must not touch SQL. Pages call the
+    repository/service functions of the module that owns each table."""
+    import re
+    from pathlib import Path
+
+    ui = Path(__file__).resolve().parents[1] / "src" / "market_intelligence" / "ui"
+    sql = re.compile(r"\.execute(many|script)?\(|\b(SELECT|INSERT|UPDATE|DELETE)\s+\S|\bFROM\s+[a-z_]+\b.*\bWHERE\b")
+    offenders = [f"{f.name}:{i}: {line.strip()}" for f in sorted(ui.glob("*.py"))
+                 for i, line in enumerate(f.read_text().splitlines(), 1) if sql.search(line)]
+    assert offenders == []

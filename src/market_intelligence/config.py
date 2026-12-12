@@ -57,6 +57,8 @@ class AnalysisSection:
     screen_abs_roc20: float = 0.10
     screen_volume_z: float = 2.0
     candidate_queue_max: int = 10
+    # Total research_candidates rows kept (history); the oldest low-value rows are pruned.
+    candidate_history_max: int = 500
 
 
 @dataclass(frozen=True)
@@ -280,6 +282,9 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("analysis.screen_abs_roc20", "screen thresholds out of range")
     if not 1 <= a.candidate_queue_max <= 50:
         raise ConfigError("analysis.candidate_queue_max", "must be between 1 and 50 (bounded queue)")
+    if not max(50, a.candidate_queue_max) <= a.candidate_history_max <= 100_000:
+        raise ConfigError("analysis.candidate_history_max",
+                          "must be between 50 (and at least candidate_queue_max) and 100000 (bounded history)")
     if cfg.logging.level.upper() not in LOG_LEVELS:
         raise ConfigError("logging.level", f"must be one of {', '.join(LOG_LEVELS)}")
     unknown = [p for p in cfg.providers.enabled if p not in KNOWN_PROVIDERS]

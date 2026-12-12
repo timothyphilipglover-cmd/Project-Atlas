@@ -1,8 +1,8 @@
 # CLAUDE.md — Market Intelligence
 
-Spec: `Market_Intelligence_Master_Specification_v2 (1).docx` (read-only; export with
-`textutil -convert txt`). Milestone prompts: `Claude_Code_Implementation_Prompts.docx`.
-Status, decisions and test results: `PROJECT_STATE.md` — update it at the end of each milestone.
+Spec: `info/Market_Intelligence_Master_Specification_v2 (1).docx` (read-only; export with
+`textutil -convert txt`). Milestone prompts: `info/Claude_Code_Implementation_Prompts.docx`.
+Status, decisions and test results: `info/PROJECT_STATE.md` — update it at the end of each milestone.
 
 ## Hard constraints (never relax)
 - Research/paper only. No order placement, brokerage/exchange execution, execution

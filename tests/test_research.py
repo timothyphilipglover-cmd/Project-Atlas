@@ -100,6 +100,36 @@ def test_news_and_market_context_are_honest(seeded):
     del solo
 
 
+def test_historical_research_ignores_everything_recorded_after_as_of(repo, conn, tmp_path):
+    """Regression for audit A5: research at a past as_of must be identical whether or
+    not later observations (own and peer) and later trader studies exist."""
+    from market_intelligence.data.store import load_series
+
+    past = datetime(2025, 3, 31, 23, 0, tzinfo=timezone.utc)
+    for key in (AAPL, MSFT):
+        repo.add(AssetSpec(key.asset_class, key.venue, key.symbol, key.quote_currency), approve=True)
+    ingest(conn, FixtureProvider(), [AAPL, MSFT], FixedClock(past))
+    known = len(load_series(conn, AAPL.asset_id, "fixture"))
+    before = {n.module: n.to_payload() for n in run_modules(conn, [AAPL], past, 3)}
+    assert before["technical"]["provenance"]["bars"] == str(known)
+    assert before["market_context"]["status"] == "ok"  # MSFT is a peer
+    assert before["trader_pattern"]["status"] == "unavailable"
+
+    ingest(conn, FixtureProvider(), [AAPL, MSFT], FixedClock(NOW))  # three more months, own and peer
+    f = tmp_path / "trades.csv"
+    f.write_text(TRADES)
+    traders.import_trades(conn, f, "my export", True, NOW)
+    traders.study(conn, "alice", NOW)  # a study recorded after `past`
+    assert len(load_series(conn, AAPL.asset_id, "fixture")) > known
+
+    after = {n.module: n.to_payload() for n in run_modules(conn, [AAPL], past, 3)}
+    assert after == before
+    # the later data is real and does change research at the later time
+    today = {n.module: n.to_payload() for n in run_modules(conn, [AAPL], NOW, 3)}
+    for module in ("technical", "quantitative", "market_context", "trader_pattern"):
+        assert today[module] != before[module], module
+
+
 def test_trader_pattern_inactive_until_validated(seeded, tmp_path):
     f = tmp_path / "trades.csv"
     f.write_text(TRADES)

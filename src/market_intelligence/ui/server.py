@@ -5,6 +5,13 @@ Read paths render stored data only — no fabricated values. A few POST actions
 position, save view preferences) require a per-process action token embedded in
 every form. The UI never starts or stops the service process, so closing the
 browser cannot stop monitoring.
+
+Every request must carry a loopback Host header naming this server's port
+(127.0.0.1, localhost or [::1]), which defeats DNS rebinding: a hostile page whose
+name resolves to 127.0.0.1 still sends its own Host and gets 403, so it never sees
+the action token. A request that carries an Origin header must come from one of
+those same loopback origins, so cross-site form posts are refused even before the
+token check.
 """
 
 from __future__ import annotations
@@ -18,18 +25,23 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from ..alerts.engine import AlertConfig
-from ..clock import Clock, parse_utc, utc_iso
+from ..alerts.engine import alert_counts
+from ..clock import Clock
 from ..config import Config
-from ..data.store import assess_freshness, load_series, preferred_provider
+from ..data.store import assess_freshness, latest_bar, load_series, preferred_provider
 from ..analysis.features import feature_table, snapshot
 from ..analysis.context import regimes
 from ..db import connect, migrate_database
+from ..errors import AssetNotFound
+from ..evaluation.harness import recent_runs
+from ..evaluation.outcomes import accuracy_by_segment, summarise
 from ..forecasts.store import latest_forecasts
 from ..paths import db_path
 from ..portfolio import ledger
-from ..registry import AssetKey
+from ..registry import AssetKey, AssetRepository
+from ..research import traders as trader_research
 from ..service import health
+from ..service.preferences import save_view_preferences, view_preferences
 from ..service.scheduler import Service
 from . import render as R
 
@@ -49,41 +61,35 @@ class Dashboard:
 
     # -- settings ------------------------------------------------------------
     def prefs(self, conn) -> dict:
-        rows = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM app_settings")}
-        return {"class_filter": rows.get("class_filter", "all"), "state_filter": rows.get("state_filter", "all")}
+        return view_preferences(conn)
 
     def save_prefs(self, conn, values: dict) -> None:
-        now = utc_iso(self.clock.now())
-        for key in ("class_filter", "state_filter"):
-            if key in values:
-                conn.execute("INSERT INTO app_settings (key, value, updated_at) VALUES (?,?,?)"
-                             " ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                             (key, str(values[key])[:40], now))
+        save_view_preferences(conn, values, self.clock.now())
 
     # -- pages ---------------------------------------------------------------
     def overview(self, conn) -> str:
         now = self.clock.now()
         prefs = self.prefs(conn)
-        assets = conn.execute("SELECT * FROM assets WHERE status='active' ORDER BY asset_class, symbol").fetchall()
+        assets = AssetRepository(conn).list()
         latest = {(f["asset_id"], f["horizon"]): f for f in latest_forecasts(conn, limit=500)}
         rows = []
         for a in assets:
-            if prefs["class_filter"] != "all" and a["asset_class"] != prefs["class_filter"]:
+            if prefs["class_filter"] != "all" and a.asset_class != prefs["class_filter"]:
                 continue
-            states = [latest[(a["asset_id"], h)] for h in range(1, 6) if (a["asset_id"], h) in latest]
+            states = [latest[(a.asset_id, h)] for h in range(1, 6) if (a.asset_id, h) in latest]
             if prefs["state_filter"] != "all" and not any(s["research_state"] == prefs["state_filter"] for s in states):
                 continue
-            f1 = latest.get((a["asset_id"], 1))
-            key = AssetKey.from_id(a["asset_id"])
+            f1 = latest.get((a.asset_id, 1))
+            key = AssetKey.from_id(a.asset_id)
             fresh = assess_freshness(conn, key, now, self.config.providers.enabled,
                                      self.config.data.stale_after_periods)
-            last = conn.execute("SELECT close, observed_at, is_synthetic FROM observations WHERE asset_id=?"
-                                " ORDER BY observed_at DESC LIMIT 1", (a["asset_id"],)).fetchone()
+            # the same single provider freshness used, observable now (never stitched)
+            last = latest_bar(conn, a.asset_id, fresh.provider, now) if fresh.provider else None
             rows.append([
-                f'<a href="/asset?asset_id={a["asset_id"]}">{R.esc(a["asset_id"])}</a>'
-                + (" " + R.synthetic_badge(last["is_synthetic"]) if last else ""),
-                R.esc(a["asset_class"]),
-                R.esc(last["close"]) if last else '<span class="muted">no data</span>',
+                f'<a href="/asset?asset_id={a.asset_id}">{R.esc(a.asset_id)}</a>'
+                + (" " + R.synthetic_badge(last.is_synthetic) if last else ""),
+                R.esc(a.asset_class),
+                R.esc(last.close) if last else '<span class="muted">no data</span>',
                 f'{R.esc(fresh.state)} <span class="k">({R.esc(fresh.data_status or "—")})</span>',
                 R.esc(f1["research_state"]) if f1 else '<span class="muted">not analysed</span>',
                 R.esc(f1["predicted_direction"]) if f1 else "—",
@@ -94,7 +100,7 @@ class Dashboard:
                      f'· exposure {R.fmt_num(s.get("exposure_pct"))}%') if s.get("initialised") else \
             '<span class="muted">no paper account initialised</span>'
         health_snap = health.snapshot(conn, self.data_dir, self.config)
-        alerts = conn.execute("SELECT count(*), coalesce(sum(delivered),0) FROM alerts").fetchone()
+        alerts = alert_counts(conn)
         body = (
             '<h1>Overview</h1><div class="grid">'
             + R.card("Watchlist", str(health_snap["counts"]["assets_active"]),
@@ -102,7 +108,7 @@ class Dashboard:
             + R.card("Latest states", str(sum(1 for f in latest.values() if f["research_state"].startswith("STRONG"))),
                      ["strong labels require a validated gate"])
             + R.card("Paper portfolio", None, [portfolio], tag="simulation")
-            + R.card("Alerts", f"{alerts[0]}", [f"{alerts[1]} delivered",
+            + R.card("Alerts", f"{alerts['total']}", [f"{alerts['delivered']} delivered",
                                                 "disabled" if not self.config.alerts.enabled else "enabled"])
             + R.card("Background", "paused" if health_snap["paused"] else "active",
                      [f'last tick {R.when(health_snap["last_tick"])}'])
@@ -117,8 +123,9 @@ class Dashboard:
     def asset(self, conn, asset_id: str) -> str:
         now = self.clock.now()
         key = AssetKey.from_id(asset_id)
-        a = conn.execute("SELECT * FROM assets WHERE asset_id=?", (key.asset_id,)).fetchone()
-        if a is None:
+        try:
+            a = AssetRepository(conn).get(key.asset_id)
+        except AssetNotFound:
             return R.page("Unknown asset", '<h1>Unknown asset</h1><p class="empty">Not in the registry.</p>')
         provider = preferred_provider(conn, key.asset_id, self.config.providers.enabled)
         bars = load_series(conn, key.asset_id, provider, now) if provider else []
@@ -145,8 +152,8 @@ class Dashboard:
                   R.esc(f["endpoint_session"])] for f in forecasts]
         body = (f'<h1>{R.esc(key.asset_id)} {R.synthetic_badge(bars[0].is_synthetic if bars else False)}</h1>'
                 f'<div class="grid">'
-                + R.card("Metadata", None, [f"class {a['asset_class']} · venue {a['venue']} · quote {a['quote_currency']}",
-                                            f"name {a['name'] or '—'} · source {a['source']}"])
+                + R.card("Metadata", None, [f"class {a.asset_class} · venue {a.venue} · quote {a.quote_currency}",
+                                            f"name {a.name or '—'} · source {a.source}"])
                 + R.card("Provenance", provider or "none",
                          [f"freshness {fresh.state} · {fresh.data_status or '—'}",
                           f"calendar {fresh.calendar} ({fresh.calendar_note})",
@@ -160,30 +167,28 @@ class Dashboard:
         return R.page(key.asset_id, body)
 
     def accuracy(self, conn) -> str:
-        rows = conn.execute(
-            "SELECT f.asset_class, f.horizon, f.model_id, f.predicted_direction, o.realized_direction,"
-            " f.probability_up FROM forecasts f JOIN forecast_outcomes o ON o.forecast_id=f.forecast_id"
-            " WHERE o.status='resolved'").fetchall()
-        from ..evaluation.metrics import Scored, score
-
-        groups: dict = {}
-        for r in rows:
-            groups.setdefault((r["asset_class"], r["horizon"], r["model_id"]), []).append(
-                Scored(r["predicted_direction"], r["realized_direction"], r["probability_up"]))
         out = []
-        for (cls, h, model), preds in sorted(groups.items()):
-            rep = score(preds)
-            out.append([R.esc(cls), R.esc(h), R.esc(model), R.esc(R.fmt_num(rep.accuracy, 3)),
+        for g in accuracy_by_segment(conn):
+            rep = g["report"]
+            out.append([R.esc(g["asset_class"]), R.esc(g["horizon"]), R.esc(g["model"]),
+                        R.esc(R.fmt_num(rep.accuracy, 3)),
                         R.esc(str(rep.accuracy_ci) if rep.accuracy_ci else None), R.esc(rep.evaluated),
                         R.esc(R.fmt_num(rep.coverage, 2)), R.esc(R.fmt_num(rep.brier, 4)),
                         R.esc(R.fmt_num(rep.calibration_error, 4)),
                         "SPARSE" if rep.sparse else "ok"])
-        evals = conn.execute("SELECT run_id, created_at, asset_class, horizon, samples, status, criteria_json"
-                             " FROM evaluation_runs ORDER BY created_at DESC LIMIT 20").fetchall()
+        by_status = summarise(conn).by_status
+        statuses = ("resolved", "missing", "expired", "invalidated", "abstained")
+        evals = recent_runs(conn, 20)
         body = ('<h1>Accuracy</h1><p class="k">Directional accuracy of resolved forecasts. Neutral outcomes are '
                 'excluded and reported separately; sparse segments must not be interpreted.</p>'
                 + R.table(["Class", "H", "Model", "Accuracy", "95% CI", "Scored", "Coverage", "Brier",
                            "Calib. error", "Samples"], out)
+                + "<h2>Outcomes by status (active forecasts)</h2>"
+                + R.table(["Status", "Count", "Scored"],
+                          [[R.esc(st), R.esc(by_status.get(st, 0)), "yes" if st == "resolved" else "no"]
+                           for st in statuses])
+                + '<p class="k">missing = the endpoint bar is absent although later data exists; expired = no '
+                  'data arrived at or after the endpoint within the grace period.</p>'
                 + "<h2>Evaluation runs (walk-forward, purged)</h2>"
                 + R.table(["Run", "When", "Class", "H", "Samples", "Status"],
                           [[R.esc(e["run_id"]), R.when(e["created_at"]), R.esc(e["asset_class"]), R.esc(e["horizon"]),
@@ -195,7 +200,7 @@ class Dashboard:
         if not s.get("initialised"):
             return R.page("Paper portfolio", '<h1>Paper portfolio</h1><p class="empty">No paper account '
                                              'initialised. Run <code>mi sim init</code>.</p>')
-        eq = [e["equity"] for e in conn.execute("SELECT equity FROM sim_equity ORDER BY session_date")]
+        eq = ledger.equity_curve(conn)
         body = ('<h1>Paper portfolio <span class="tag">simulation</span></h1>'
                 '<div class="grid">'
                 + R.card("Equity", R.fmt_money(s["equity"]),
@@ -219,16 +224,15 @@ class Dashboard:
                 + R.table(["Asset", "Entry", "Exit", "Realised", "Forecast"], [
                     [R.esc(p["asset_id"]), R.esc(p["entry_session"]), R.esc(p["exit_session"]),
                      R.esc(R.fmt_money(p["realized_pnl"])), R.esc(p["forecast_id"])]
-                    for p in conn.execute("SELECT * FROM sim_positions WHERE status='closed'"
-                                          " ORDER BY id DESC LIMIT 50")])
+                    for p in ledger.closed_positions(conn, 50)])
                 + f'<p class="k">{R.esc(s["note"])}. Benchmark: '
                 + (R.esc(f'{s["benchmark"]["return"]:+.2%} ({s["benchmark"]["asset_id"]})')
                    if s["benchmark"].get("available") else "unavailable (none configured)") + "</p>")
         return R.page("Paper portfolio", body)
 
     def traders(self, conn) -> str:
-        imports = conn.execute("SELECT * FROM trader_imports ORDER BY id DESC LIMIT 20").fetchall()
-        studies = conn.execute("SELECT * FROM trader_studies ORDER BY id DESC LIMIT 20").fetchall()
+        imports = trader_research.recent_imports(conn, 20)
+        studies = trader_research.recent_studies(conn, 20)
         body = ('<h1>Traders <span class="tag">research only</span></h1>'
                 '<p class="k">Manually selected traders only. No ranking, no copying, no orders. Derived '
                 'features stay inactive until independently validated.</p>'
@@ -294,8 +298,7 @@ class Dashboard:
             return HTTPStatus.OK, "service resumed"
         if name == "analyze":
             from ..forecasts.engine import AnalysisSettings, analyze
-            keys = [AssetKey.from_id(r[0]) for r in conn.execute(
-                "SELECT asset_id FROM assets WHERE status='active' LIMIT 50")]
+            keys = [AssetKey.from_id(a.asset_id) for a in AssetRepository(conn).list()[:50]]
             rep = analyze(conn, keys, self.clock.now(), AnalysisSettings.from_config(self.config))
             return HTTPStatus.OK, f"analysis run {rep.run_id}: {rep.created} forecasts"
         if name == "sim-close":
@@ -305,9 +308,34 @@ class Dashboard:
         return HTTPStatus.NOT_FOUND, "unknown action"
 
 
+LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def allowed_hosts(port: int) -> set[str]:
+    hosts = {f"{name}:{port}" for name in LOOPBACK_NAMES}
+    return hosts | set(LOOPBACK_NAMES) if port == 80 else hosts
+
+
+def request_refusal(headers, port: int) -> str | None:
+    """Why a request must be refused (Host/Origin checks), or None if acceptable."""
+    hosts = allowed_hosts(port)
+    if (headers.get("Host") or "").strip().lower() not in hosts:
+        return "request refused: unexpected Host header (the dashboard answers on loopback only)"
+    origin = headers.get("Origin")
+    if origin is not None and origin.strip().lower() not in {f"http://{h}" for h in hosts}:
+        return "request refused: cross-origin request"
+    return None
+
+
 def make_handler(dash: Dashboard):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MarketIntelligenceUI/1"
+
+        def _refused(self) -> bool:
+            why = request_refusal(self.headers, self.server.server_address[1])
+            if why:
+                self._send(HTTPStatus.FORBIDDEN, why, "text/plain; charset=utf-8")
+            return why is not None
 
         def log_message(self, fmt, *args):  # keep the console quiet; service logs are separate
             return
@@ -322,6 +350,8 @@ def make_handler(dash: Dashboard):
             self.wfile.write(data)
 
         def do_GET(self):
+            if self._refused():
+                return
             url = urlparse(self.path)
             conn = dash.conn()
             try:
@@ -348,6 +378,8 @@ def make_handler(dash: Dashboard):
                 conn.close()
 
         def do_POST(self):
+            if self._refused():
+                return
             url = urlparse(self.path)
             length = min(int(self.headers.get("Content-Length") or 0), 10_000)
             values = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8", "replace")).items()}

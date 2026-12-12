@@ -6,9 +6,8 @@ import json
 import sys
 
 from .evaluation.harness import drift_report, run_evaluation
-from .evaluation.metrics import Scored, score
-from .evaluation.outcomes import resolve_due, summarise
-from .evaluation.registry import PROMOTION_CRITERIA, _criteria_failures, promote, rollback
+from .evaluation.outcomes import accuracy_by_segment, resolve_due, summarise
+from .evaluation.registry import promote, promotion_review, rollback, validate_gate
 
 
 def cmd_evaluate(ctx) -> int:
@@ -65,8 +64,8 @@ def cmd_outcomes(ctx) -> int:
     rep = resolve_due(ctx.conn, ctx.clock.now())
     s = summarise(ctx.conn)
     ctx.emit({"resolved_this_run": rep.to_dict(), "totals": s.to_dict()},
-             f"resolved {rep.resolved}, missing {rep.missing}, invalidated {rep.invalidated}, "
-             f"abstained {rep.abstained}, still pending {rep.pending}\n"
+             f"resolved {rep.resolved}, missing {rep.missing}, expired {rep.expired}, "
+             f"invalidated {rep.invalidated}, abstained {rep.abstained}, still pending {rep.pending}\n"
              f"by status {s.by_status}\nby direction {s.by_direction}")
     return 0
 
@@ -81,53 +80,70 @@ def cmd_models(ctx) -> int:
 
 
 def cmd_promote(ctx) -> int:
+    """Criteria and metrics come from the stored evaluation run named in the model's
+    spec (never from registry notes or flags). The approver may declare a research
+    gate; without one the model is active with a closed gate (no strong states)."""
     a = ctx.args
-    row = ctx.conn.execute("SELECT * FROM model_registry WHERE model_id=? AND version=?",
-                           (a.model_id, a.version)).fetchone()
-    if row is None:
+    try:
+        review = promotion_review(ctx.conn, a.model_id, a.version)
+    except LookupError:
         print("error: model not found", file=sys.stderr)
         return 9
-    cues = json.loads(row["notes"] or "{}")
-    run_id = json.loads(row["spec_json"] or "{}").get("evaluation_run")
+    gate = None
+    if (a.gate_min_probability is None) != (a.gate_min_groups is None):
+        print("error: declare both --gate-min-probability and --gate-min-groups, or neither", file=sys.stderr)
+        return 2
+    if a.gate_min_probability is not None:
+        gate = {"min_probability": a.gate_min_probability, "min_supporting_groups": a.gate_min_groups}
     if not a.approve:
-        fails = _criteria_failures(cues.get("metrics", {}), PROMOTION_CRITERIA)
-        print("Would promote " + a.model_id + "@" + a.version + " (recorded predeclared criteria).\n"
-              + ("Blocking: " + "; ".join(fails) if fails else "Criteria appear satisfied.")
+        fails = list(review["failures"])
+        if gate is not None:
+            try:
+                validate_gate(gate)
+            except ValueError as exc:
+                fails.append(str(exc))
+        print(f"Would promote {a.model_id}@{a.version} (scope {review['scope'][0]}/h{review['scope'][1]}) "
+              f"using stored evaluation run {review['run_id']}.\n"
+              + ("Blocking: " + "; ".join(fails) if fails else "Criteria satisfied by the stored run.")
+              + ("\nGate: " + json.dumps(gate) if gate else "\nGate: none declared (strong states stay disabled)")
               + "\nRe-run with --approve to promote.", file=sys.stderr)
         return 3
     try:
-        res = promote(ctx.conn, a.model_id, a.version, a.approved_by, cues.get("metrics", {}), run_id)
+        res = promote(ctx.conn, a.model_id, a.version, a.approved_by, gate=gate)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 5
-    ctx.emit(res, f"promoted {a.model_id}@{a.version} by {a.approved_by}; previous models retired")
+    retired = ", ".join(res["retired"]) or "none"
+    ctx.emit(res, f"promoted {a.model_id}@{a.version} by {a.approved_by} for "
+                  f"{res['scope']['asset_class']}/h{res['scope']['horizon']} (run {res['evaluation_run']}); "
+                  f"retired in this scope: {retired}; gate: "
+                  + (json.dumps(res["gate"]) if res["gate"] else "closed (none declared)"))
     return 0
 
 
 def cmd_rollback(ctx) -> int:
-    res = rollback(ctx.conn, ctx.args.model_id, ctx.args.to_version, ctx.args.reason)
-    ctx.emit(res, f"rolled back: active {res['model_id']}@{res['active_version']}")
+    try:
+        res = rollback(ctx.conn, ctx.args.model_id, ctx.args.to_version, ctx.args.reason)
+    except LookupError:
+        print("error: model not found", file=sys.stderr)
+        return 9
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 5
+    ctx.emit(res, f"rolled back {res['scope']['asset_class']}/h{res['scope']['horizon']}: "
+                  f"active {res['model_id']}@{res['active_version']}")
     return 0
 
 
 def cmd_accuracy(ctx) -> int:
-    rows = ctx.conn.execute(
-        "SELECT f.asset_class, f.horizon, f.model_id, f.predicted_direction, o.realized_direction,"
-        " f.probability_up FROM forecasts f JOIN forecast_outcomes o ON o.forecast_id=f.forecast_id"
-        " WHERE o.status='resolved'").fetchall()
-    groups = {}
-    for r in rows:
-        key = (r["asset_class"], r["horizon"], r["model_id"])
-        groups.setdefault(key, []).append(Scored(r["predicted_direction"], r["realized_direction"],
-                                                 r["probability_up"]))
-    out = []
-    for (cls, h, model), preds in sorted(groups.items()):
-        rep = score(preds)
-        out.append({"asset_class": cls, "horizon": h, "model": model, **rep.to_dict()})
+    out = [{"asset_class": g["asset_class"], "horizon": g["horizon"], "model": g["model"], **g["report"].to_dict()}
+           for g in accuracy_by_segment(ctx.conn)]
+    by_status = summarise(ctx.conn).by_status
     lines = [f"{o['asset_class']:<7} h{o['horizon']} {o['model']:<22} acc={o['accuracy']} "
              f"ci={o['accuracy_ci']} n={o['evaluated']} coverage={o['coverage']} brier={o['brier']}"
              + (" SPARSE" if o["sparse"] else "") for o in out]
-    ctx.emit(out, "\n".join(lines) or "no resolved outcomes yet")
+    lines.append("outcomes by status: " + (", ".join(f"{k} {v}" for k, v in sorted(by_status.items())) or "none"))
+    ctx.emit(out, "\n".join(lines) if out else "no resolved outcomes yet\n" + lines[-1])
     return 0
 
 
@@ -163,6 +179,9 @@ def register(sub) -> None:
     pr.add_argument("version")
     pr.add_argument("--approve", action="store_true")
     pr.add_argument("--approved-by", default="user", help="who approves (recorded)")
+    pr.add_argument("--gate-min-probability", type=float,
+                    help="research gate: calibrated probability needed for a strong state (0.5-1)")
+    pr.add_argument("--gate-min-groups", type=int, help="research gate: supporting evidence groups needed (1-10)")
     pr.set_defaults(fn=cmd_promote)
     rb = mods.add_parser("rollback")
     rb.add_argument("model_id")

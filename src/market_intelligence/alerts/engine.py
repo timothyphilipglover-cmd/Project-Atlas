@@ -105,6 +105,11 @@ def _body(p: dict) -> str:
             f"+ {ev}\n- {ce}\n{DISCLAIMER}")
 
 
+def alert_counts(conn: sqlite3.Connection) -> dict:
+    total, delivered = conn.execute("SELECT count(*), coalesce(sum(delivered), 0) FROM alerts").fetchone()
+    return {"total": total, "delivered": delivered}
+
+
 def send_test(conn: sqlite3.Connection, notifier, now: datetime) -> dict:
     eid = "test_" + hashlib.sha256(utc_iso(now).encode()).hexdigest()[:16]
     body = "TEST notification — Research / simulation only. Not advice."

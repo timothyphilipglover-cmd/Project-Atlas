@@ -154,7 +154,11 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
         if plan_error:
             raise ValueError(plan_error)
         _evaluate(conn, run_id, samples, plan, horizon, res)
-        conn.execute("UPDATE evaluation_runs SET status='ok', model_version=? WHERE run_id=?", (res.registered or "-", run_id))
+        # One write: after this the run is frozen (migration 0009 trigger), and promotion
+        # reloads these stored metrics instead of trusting any caller.
+        conn.execute("UPDATE evaluation_runs SET status='ok', model_version=?, metrics_json=?, comparisons_json=?"
+                     " WHERE run_id=?", (res.registered or "-", json.dumps(res.metrics), json.dumps(res.comparisons),
+                                         run_id))
         res.status = "ok"
     except ValueError as exc:
         conn.execute("UPDATE evaluation_runs SET status='failed' WHERE run_id=?", (run_id,))
@@ -295,6 +299,12 @@ def _class_of(conn, run_id):
 
 def _horizon_of(conn, run_id):
     return conn.execute("SELECT horizon FROM evaluation_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+
+
+def recent_runs(conn, limit: int = 20) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT run_id, created_at, asset_class, horizon, samples, status FROM evaluation_runs"
+        " ORDER BY created_at DESC LIMIT ?", (limit,))]
 
 
 def drift_report(conn, model_id: str | None = None, window: int = 60) -> dict:

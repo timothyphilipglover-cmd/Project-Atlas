@@ -253,3 +253,58 @@ def test_export_writes_static_pages(seeded, tmp_path, capsys):
         html = (out / f"{name}.html").read_text()
         assert "Research / simulation only" in html
     assert "exported 5" in capsys.readouterr().out
+
+
+# --- Host / Origin validation (audit A9) ----------------------------------------
+
+def raw(url, method, path, headers, data=None):
+    """HTTP request with caller-controlled Host/Origin headers."""
+    import http.client
+
+    u = urllib.parse.urlparse(url)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers.items():
+        c.putheader(k, v)
+    if body is not None:
+        c.putheader("Content-Type", "application/x-www-form-urlencoded")
+        c.putheader("Content-Length", str(len(body)))
+    c.endheaders(body)
+    r = c.getresponse()
+    out = r.status, r.read().decode()
+    c.close()
+    return out
+
+
+def test_dashboard_refuses_foreign_host_headers(dashboard):
+    """DNS rebinding: a page on evil.example resolved to 127.0.0.1 sends its own
+    Host. It must not get pages, and so must not get the action token in them."""
+    url, dash = dashboard
+    port = urllib.parse.urlparse(url).port
+    for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}"):
+        assert raw(url, "GET", "/settings", {"Host": host})[0] == 200, host
+    for host in ("evil.example", f"evil.example:{port}", f"127.0.0.1:{port + 1}", f"127.0.0.1.evil.example:{port}"):
+        for path in ("/settings", "/health", "/"):
+            code, body = raw(url, "GET", path, {"Host": host})
+            assert code == 403 and dash.token not in body, (host, path)
+    assert raw(url, "GET", "/", {})[0] == 403  # no Host at all
+    code, _ = raw(url, "POST", "/actions/pause", {"Host": f"evil.example:{port}"}, {"token": dash.token})
+    assert code == 403
+
+
+def test_dashboard_refuses_cross_origin_posts(dashboard):
+    url, dash = dashboard
+    port = urllib.parse.urlparse(url).port
+    host = {"Host": f"127.0.0.1:{port}"}
+    for origin in ("http://evil.example", "null", f"http://127.0.0.1:{port + 1}", f"https://127.0.0.1:{port}"):
+        code, _ = raw(url, "POST", "/actions/pause", dict(host, Origin=origin), {"token": dash.token})
+        assert code == 403, origin
+    conn = dash.conn()
+    assert conn.execute("SELECT count(*) FROM service_state WHERE key='paused' AND value='1'").fetchone()[0] == 0
+    conn.close()
+    code, msg = raw(url, "POST", "/actions/pause", dict(host, Origin=f"http://localhost:{port}"), {"token": dash.token})
+    assert code == 200 and "paused" in msg
+    code, msg = raw(url, "POST", "/actions/resume", dict(host, Origin=f"http://127.0.0.1:{port}"), {"token": dash.token})
+    assert code == 200 and "resumed" in msg  # what a browser sends for a same-origin form
+    assert raw(url, "GET", "/", dict(host, Origin="http://evil.example"))[0] == 403

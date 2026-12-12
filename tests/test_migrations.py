@@ -114,3 +114,47 @@ def test_asset_events_append_only(conn):
         conn.execute("UPDATE asset_events SET event='removed'")
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
         conn.execute("DELETE FROM asset_events")
+
+
+def _forecast_row(conn, fid):
+    cols = dict(forecast_id=fid, asset_id="stock:XNAS:AAPL:USD", asset_class="stock", horizon=1,
+                horizon_unit="session", created_at="t", as_of=fid, convention_version="c", neutral_band=0.0,
+                model_id="m", model_version="1", feature_version="f", predicted_direction="up",
+                probability_status="not_calibrated", research_state="NO_ACTION", state_reason="r",
+                features_json="{}", evidence_json="[]", counter_evidence_json="[]", regime_json="{}",
+                data_quality_json="{}", invalidation_json="[]", provenance_json="{}", is_synthetic=1)
+    conn.execute(f"INSERT INTO forecasts ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                 tuple(cols.values()))
+
+
+def test_expired_outcome_migration_keeps_rows_and_immutability(db_path, tmp_path):
+    """0010 rebuilds forecast_outcomes to allow 'expired'. Existing outcomes must
+    survive and the immutability triggers must come back."""
+    import shutil
+
+    mig = tmp_path / "mig"
+    mig.mkdir()
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if f.name[:4] < "0010":
+            shutil.copy(f, mig / f.name)
+    conn = connect(db_path)
+    MigrationRunner(conn, mig).migrate()
+    _insert(conn)
+    for fid in ("f1", "f2"):
+        _forecast_row(conn, fid)
+    conn.execute("INSERT INTO forecast_outcomes (forecast_id, status, realized_return, realized_direction,"
+                 " is_correct, evaluated_at) VALUES ('f1', 'resolved', 0.01, 'up', 1, 't')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO forecast_outcomes (forecast_id, status, evaluated_at) VALUES ('f2','expired','t')")
+    assert MigrationRunner(conn, MIGRATIONS_DIR).migrate()[0] == "0010"
+    row = conn.execute("SELECT * FROM forecast_outcomes WHERE forecast_id='f1'").fetchone()
+    assert (row["status"], row["realized_return"], row["is_correct"]) == ("resolved", 0.01, 1)
+    conn.execute("INSERT INTO forecast_outcomes (forecast_id, status, evaluated_at) VALUES ('f2','expired','t')")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("UPDATE forecast_outcomes SET status='missing' WHERE forecast_id='f2'")
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        conn.execute("DELETE FROM forecast_outcomes")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO forecast_outcomes (forecast_id, status, evaluated_at) VALUES ('f9','expired','t')")
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()

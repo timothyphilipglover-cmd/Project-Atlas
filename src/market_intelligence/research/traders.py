@@ -154,6 +154,14 @@ def study(conn: sqlite3.Connection, trader_id: str, now: datetime) -> dict:
     return payload
 
 
+def recent_imports(conn, limit: int = 20) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM trader_imports ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def recent_studies(conn, limit: int = 20) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM trader_studies ORDER BY id DESC LIMIT ?", (limit,))]
+
+
 def list_traders(conn) -> list[dict]:
     rows = conn.execute("SELECT trader_id, count(*) n, sum(closed_at IS NOT NULL) closed FROM trader_trades"
                         " GROUP BY trader_id ORDER BY trader_id").fetchall()
