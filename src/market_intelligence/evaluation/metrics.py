@@ -126,6 +126,40 @@ def matched(pairs: list[tuple]) -> list[tuple]:
     return [(a, b) for a, b in pairs if a is not None and b is not None]
 
 
+def _scorable(s: Scored) -> bool:
+    return s.predicted in ("up", "down") and s.realized in ("up", "down")
+
+
+def compare_best(candidate: list[Scored], baselines: dict[str, list[Scored]]) -> dict:
+    """Candidate vs the STRONGEST baseline, on samples every model scored.
+
+    Lists are aligned (index i is the same sample for every model). Only samples
+    where the candidate and all baselines made a directional call on a directional
+    outcome are compared, so no model is judged on a selected subset.
+    """
+    n = len(candidate)
+    if any(len(b) != n for b in baselines.values()):
+        raise ValueError("candidate and baseline predictions must be aligned")
+    matched = [i for i in range(n)
+               if _scorable(candidate[i]) and all(_scorable(b[i]) for b in baselines.values())]
+
+    def acc(preds: list[Scored]):
+        if not matched:
+            return None
+        return round(sum(preds[i].predicted == preds[i].realized for i in matched) / len(matched), 4)
+
+    accs = {name: acc(b) for name, b in baselines.items()}
+    cand = acc(candidate)
+    best = max(accs, key=lambda k: -1 if accs[k] is None else accs[k]) if accs else None
+    base_acc = accs.get(best) if best else None
+    return {
+        "matched_samples": len(matched), "baselines": accs, "best_baseline": best,
+        "baseline_accuracy": base_acc, "candidate_accuracy": cand,
+        "delta": None if cand is None or base_acc is None else round(cand - base_acc, 4),
+        "sparse": len(matched) < MIN_SAMPLES,
+    }
+
+
 def compare(base: Report, candidate: Report) -> dict:
     """Candidate vs baseline difference, with a plain-language caveat."""
     if base.sparse or candidate.sparse:

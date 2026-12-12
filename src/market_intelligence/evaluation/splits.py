@@ -1,14 +1,29 @@
-"""Chronological walk-forward splits with purging.
+"""Chronological walk-forward splits, purged by TIME.
 
-Samples are labelled by the session index of their outcome. A training label
-whose endpoint falls inside (or after) the validation window overlaps it, so it
-must be purged: segment boundaries are moved apart by `purge` samples, where
-purge >= horizon. The final test segment is never used for fitting or tuning.
+Every sample has an `as_of` time (when its features were known) and a
+`label_at` time (when its outcome became known). Samples from several assets
+share timestamps, and different venues close at different instants, so:
+
+- segment boundaries are placed on the sorted DISTINCT `as_of` instants, so a
+  timestamp is never split across segments;
+- an earlier-segment sample is kept only if its label was known strictly before
+  the next segment's first forecast time, and, with `embargo` > 0, that many
+  distinct instants earlier still.
+
+Row positions are never used as a proxy for time. (Audit finding A1: a purge
+counted in rows leaks when assets are pooled, because one date holds many rows.)
+Every fold is checked by `assert_no_overlap` before it is returned.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+MIN_BLOCK_DATES = 5
+
+
+class LeakageError(ValueError):
+    """An earlier segment's label is not known before a later segment starts."""
 
 
 @dataclass(frozen=True)
@@ -17,54 +32,70 @@ class Fold:
     train: list
     validation: list
     test: list
+    purged: dict = field(default_factory=dict)
 
 
-def purged_split(n: int, purge: int, train_frac: float = 0.6, val_frac: float = 0.2) -> Fold:
-    if purge < 0:
-        raise ValueError("purge must be >= 0")
-    if not 0 < train_frac < 1 or not 0 < val_frac < 1 or train_frac + val_frac >= 1:
-        raise ValueError("invalid fractions")
-    if n < 50:
-        raise ValueError(f"too few samples ({n}) for a split")
-    cut1 = int(n * train_frac)
-    cut2 = int(n * (train_frac + val_frac))
-    train = list(range(0, max(0, cut1 - purge)))
-    val_start = cut1
-    val = list(range(val_start, max(val_start, cut2 - purge)))
-    test_start = cut2
-    test = list(range(test_start, n))
-    return Fold(0, train, val, test)
+def walk_forward(as_of: list, label_at: list, folds: int = 3, test_frac: float = 0.3,
+                 val_share: float = 0.25, embargo: int = 0) -> list[Fold]:
+    """Expanding-window folds over distinct `as_of` instants.
 
-
-def walk_forward(n: int, purge: int, folds: int = 3, min_train_frac: float = 0.5) -> list[Fold]:
-    """Expanding-window folds; each fold's test block is never used for fitting.
-
-    Fold k trains on everything before test_k (minus purge), validates on the
-    block just before test_k, and tests on test_k.
+    The last `test_frac` of instants is cut into `folds` consecutive test blocks.
+    For each block, validation is the last `val_share` of the instants before it
+    and training is everything earlier; both are then purged by label time.
+    A test block is never used for fitting or calibration in its own fold.
     """
+    if len(as_of) != len(label_at):
+        raise ValueError("as_of and label_at must be aligned")
     if folds < 1:
         raise ValueError("folds must be >= 1")
-    first_test = int(n * min_train_frac)
-    if first_test < purge + 50:
-        raise ValueError(f"too few samples ({n}) for {folds} folds")
+    if not 0 < test_frac < 1 or not 0 < val_share < 1:
+        raise ValueError("test_frac and val_share must be between 0 and 1")
+    if embargo < 0:
+        raise ValueError("embargo must be >= 0")
+    times = sorted(set(as_of))
+    n = len(times)
+    position = {t: i for i, t in enumerate(times)}
+    by_position: list[list[int]] = [[] for _ in range(n)]
+    for i, t in enumerate(as_of):
+        by_position[position[t]].append(i)
+
+    first_test = int(round(n * (1 - test_frac), 9))
     block = (n - first_test) // folds
+    if block < MIN_BLOCK_DATES:
+        raise ValueError(f"too few dates ({n}) for {folds} folds")
+
+    def members(lo: int, hi: int) -> list[int]:
+        return [i for p in range(lo, hi) for i in by_position[p]]
+
     out = []
     for k in range(folds):
         t0 = first_test + k * block
         t1 = n if k == folds - 1 else t0 + block
-        val_end = t0 - purge
-        val_start = max(0, val_end - max(50, block // 2))
-        train_end = val_start - purge
-        out.append(Fold(k, list(range(0, max(0, train_end))), list(range(val_start, max(val_start, val_end))),
-                        list(range(t0, t1))))
+        v0 = t0 - int(t0 * val_share)
+        if t0 - v0 < MIN_BLOCK_DATES or v0 - embargo < MIN_BLOCK_DATES:
+            raise ValueError(f"too few dates ({n}) for {folds} folds")
+        train_cut = times[v0 - embargo]   # train labels must be known before this
+        val_cut = times[t0 - embargo]     # validation labels must be known before this
+        train_all, val_all = members(0, v0), members(v0, t0)
+        train = [i for i in train_all if label_at[i] < train_cut]
+        validation = [i for i in val_all if label_at[i] < val_cut]
+        fold = Fold(k, train, validation, members(t0, t1),
+                    {"train": len(train_all) - len(train), "validation": len(val_all) - len(validation)})
+        assert_no_overlap(fold, as_of, label_at)
+        out.append(fold)
     return out
 
 
-def assert_no_overlap(fold: Fold, label_span: int) -> None:
-    """Raise if any training/validation sample could answer from a period that
-    overlaps the later segment (a cheap structural leakage check)."""
-    for earlier, later in ((fold.train, fold.validation), (fold.validation, fold.test), (fold.train, fold.test)):
+def assert_no_overlap(fold: Fold, as_of: list, label_at: list) -> None:
+    """Raise LeakageError unless every earlier-segment label was known strictly
+    before the later segment's first forecast time."""
+    pairs = (("train", fold.train, fold.validation), ("validation", fold.validation, fold.test),
+             ("train", fold.train, fold.test))
+    for name, earlier, later in pairs:
         if not earlier or not later:
             continue
-        if max(earlier) + label_span >= min(later):
-            raise ValueError(f"overlap: {max(earlier)}+{label_span} reaches {min(later)}")
+        last_label = max(label_at[i] for i in earlier)
+        first_forecast = min(as_of[i] for i in later)
+        if last_label >= first_forecast:
+            raise LeakageError(f"fold {fold.index}: a {name} label known at {last_label} is not before "
+                               f"the next segment starts at {first_forecast}")

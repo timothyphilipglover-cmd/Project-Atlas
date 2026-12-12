@@ -1,10 +1,13 @@
 """Historical, leakage-resistant evaluation of baselines and candidate models.
 
 Flow per (asset_class, horizon): build samples from stored bars using as-of
-features and exact-endpoint labels; sort chronologically; split with purging;
-fit on train only; calibrate on validation only; report validation and test;
-compare against baselines ON THE SAME SAMPLES; record a run manifest and store
-the candidate (never promoting it). Results are fixture results, not evidence of
+features and exact-endpoint labels, each stamped with WHEN its features and its
+label became known (UTC session closes); plan expanding walk-forward folds that
+are purged by label time (see splits.py); for each fold fit on train only,
+calibrate on validation only and score the fold's held-out test block; compare
+against the strongest baseline ON THE SAME SAMPLES; record a run manifest with
+the fold windows that actually ran, and store the last fold's model as a
+candidate (never promoting it). Results are fixture results, not evidence of
 real predictive skill.
 """
 
@@ -25,9 +28,12 @@ from ..db.connection import write_transaction
 from ..forecasts.conventions import direction_of, label
 from ..registry import AssetKey
 from .learned import PlattCalibrator, LogisticRegression, vector
-from .metrics import Scored, compare, score
+from .metrics import Scored, compare, compare_best, score
 from .registry import PROMOTION_CRITERIA, register_candidate
-from .splits import assert_no_overlap, purged_split
+from .splits import Fold, assert_no_overlap, walk_forward
+
+PURGE_RULE = "label known before next segment starts"
+BASELINES = ("baseline_persistence", "baseline_class_frequency")
 
 
 @dataclass
@@ -38,6 +44,8 @@ class Sample:
     x: list
     label: str  # up | down | neutral
     persistence: str  # up | down | neutral from the trailing h-period return
+    as_of: datetime  # reference session close (UTC): when the features were known
+    label_at: datetime  # endpoint session close (UTC): when the label became known
 
 
 @dataclass
@@ -76,9 +84,33 @@ def build_samples(conn, keys, horizon, band, provider_order=("fixture",), min_ba
             j = i - horizon
             trailing = direction_of(bars[i].close / bars[j].close - 1, band) if j >= 0 else "neutral"
             out.append(Sample((key.asset_id, bars[i].session_date.isoformat()), key.asset_id,
-                              bars[i].session_date.isoformat(), vector(snap.values), lab[0], trailing))
-    out.sort(key=lambda s: (s.session_date, s.asset_id))
+                              bars[i].session_date.isoformat(), vector(snap.values), lab[0], trailing,
+                              cal.session_close_utc(bars[i].session_date),
+                              cal.session_close_utc(lab[2].session_date)))
+    # Chronological by the instant the forecast could have been made. Venues close
+    # at different instants, so a calendar date is not a usable sort key.
+    out.sort(key=lambda s: (s.as_of, s.asset_id))
     return out
+
+
+def plan_folds(samples: list[Sample], folds: int = 3, embargo: int = 0) -> list[Fold]:
+    """Walk-forward folds purged by label time; every fold is leakage-checked."""
+    return walk_forward([s.as_of for s in samples], [s.label_at for s in samples],
+                        folds=folds, embargo=embargo)
+
+
+def fold_windows(samples: list[Sample], plan: list[Fold]) -> list[dict]:
+    def window(idx, purged=None):
+        w = {"samples": len(idx),
+             "from": utc_iso(min(samples[i].as_of for i in idx)) if idx else None,
+             "to": utc_iso(max(samples[i].as_of for i in idx)) if idx else None}
+        if purged is not None:
+            w["purged"] = purged
+        return w
+
+    return [{"fold": f.index + 1, "train": window(f.train, f.purged.get("train", 0)),
+             "validation": window(f.validation, f.purged.get("validation", 0)), "test": window(f.test)}
+            for f in plan]
 
 
 def data_version(conn, keys) -> str:
@@ -87,18 +119,27 @@ def data_version(conn, keys) -> str:
 
 
 def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: float = 0.0,
-                   provider_order=("fixture",), folds: int = 1, max_assets: int = 50) -> EvalResult:
+                   provider_order=("fixture",), folds: int = 3, embargo: int = 0,
+                   max_assets: int = 50) -> EvalResult:
     keys = [AssetKey.from_id(r[0]) for r in conn.execute(
         "SELECT asset_id FROM assets WHERE status='active' AND asset_class=? ORDER BY asset_id LIMIT ?",
         (asset_class, max_assets))]
     samples = build_samples(conn, keys, horizon, band, provider_order)
     run_id = "ev_" + hashlib.sha256(f"{asset_class}|{horizon}|{utc_iso(now)}|{len(samples)}".encode()).hexdigest()[:16]
     criteria = dict(PROMOTION_CRITERIA)
+    plan, plan_error = [], None
+    try:
+        if len(samples) < 100:
+            raise ValueError(f"only {len(samples)} samples; need at least 100")
+        plan = plan_folds(samples, folds, embargo)
+    except ValueError as exc:
+        plan_error = str(exc)
     manifest = {
         "code_version": __version__, "asset_class": asset_class, "horizon": horizon, "band": band,
         "assets": [k.asset_id for k in keys], "samples": len(samples),
         "data_version": data_version(conn, keys), "seed": 0, "folds": folds,
-        "purge": horizon + 1, "created_at": utc_iso(now),
+        "fold_windows": fold_windows(samples, plan), "purge": PURGE_RULE, "embargo": embargo,
+        "created_at": utc_iso(now),
         "note": "fixture/synthetic data; results are not evidence of real predictive skill",
     }
     conn.execute(
@@ -108,7 +149,9 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
          f"logistic_{asset_class}", "pending", horizon, asset_class, len(samples), "running"))
     res = EvalResult(run_id, "running", len(samples))
     try:
-        _evaluate(conn, run_id, samples, horizon, band, run_id, res, now)
+        if plan_error:
+            raise ValueError(plan_error)
+        _evaluate(conn, run_id, samples, plan, horizon, res)
         conn.execute("UPDATE evaluation_runs SET status='ok', model_version=? WHERE run_id=?", (res.registered or "-", run_id))
         res.status = "ok"
     except ValueError as exc:
@@ -117,24 +160,19 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
     return res
 
 
-def _evaluate(conn, run_id, samples, horizon, band, tag, res, now):
-    if len(samples) < 100:
-        raise ValueError(f"only {len(samples)} samples; need at least 100")
-    fold = purged_split(len(samples), purge=horizon + 1)
-    assert_no_overlap(fold, horizon + 1)
-    train = [samples[i] for i in fold.train]
-    val = [samples[i] for i in fold.validation]
-    test = [samples[i] for i in fold.test]
-    tr = [s for s in train if s.label in ("up", "down")]
+def _labelled(rows):
+    return [s for s in rows if s.label in ("up", "down")]
+
+
+def _fit_fold(k, train, val):
+    tr = _labelled(train)
     if len(tr) < 50 or len({s.label for s in tr}) < 2:
-        raise ValueError("training segment lacks usable labels")
+        raise ValueError(f"fold {k}: training segment lacks usable labels")
     lr = LogisticRegression.fit([s.x for s in tr], [1 if s.label == "up" else 0 for s in tr])
-    val_ok = [s for s in val if s.label in ("up", "down")]
+    val_ok = _labelled(val)
     calibrator = PlattCalibrator.fit([lr.logit(s.x) for s in val_ok],
                                      [1 if s.label == "up" else 0 for s in val_ok]) if val_ok else None
-    up_freq = sum(1 for s in tr if s.label == "up") / len(tr)
-    freq_dir = "up" if up_freq > 0.5 else "down"
-
+    freq_dir = "up" if sum(1 for s in tr if s.label == "up") / len(tr) > 0.5 else "down"
     variants = {
         "baseline_persistence": lambda s: (s.persistence, None),
         "baseline_class_frequency": lambda s: (freq_dir, None),
@@ -143,48 +181,93 @@ def _evaluate(conn, run_id, samples, horizon, band, tag, res, now):
             (_dir(calibrator.calibrate(lr.logit(s.x))), calibrator.calibrate(lr.logit(s.x)))
             if calibrator else ("neutral", None)),
     }
-    segments = {"train": train, "validation": val, "test": test}
-    scored = {}
-    for name, fn in variants.items():
-        for seg, rows in segments.items():
-            preds = []
-            for s in rows:
-                direction, probability = fn(s)
-                preds.append(Scored(direction, s.label, probability, asset_id=s.asset_id))
-            rep = score(preds)
-            scored[(name, seg)] = (rows, preds, rep)
-            _store(conn, run_id, seg, name, rep)
+    return lr, calibrator, len(tr), variants
 
-    test_rep = scored[("logistic_calibrated", "test")][2]
-    res.metrics = {
-        "train_samples": len(train), "validation_samples": len(val), "test_samples": len(test),
-        "segment_test": test_rep.to_dict(),
-        "calibration_error": scored[("logistic_calibrated", "validation")][2].calibration_error,
-        "coverage": test_rep.coverage,
-    }
 
-    # Matched-sample comparison: identical samples where both candidate and the
-    # persistence baseline made a scorable prediction.
-    test_rows, test_preds, _ = scored[("logistic_calibrated", "test")]
-    base_preds = scored[("baseline_persistence", "test")][1]
+def _predict(fn, rows):
+    out = []
+    for s in rows:
+        direction, probability = fn(s)
+        out.append(Scored(direction, s.label, probability, asset_id=s.asset_id))
+    return out
 
-    def scorable(sample, pred):
-        return pred.predicted in ("up", "down") and pred.realized in ("up", "down")
 
-    cand = {s.key: p for s, p in zip(test_rows, test_preds) if scorable(s, p)}
-    base = {s.key: p for s, p in zip(test_rows, base_preds) if scorable(s, p)}
-    common = sorted(set(cand) & set(base))
-    cand_rep, base_rep = score([cand[k] for k in common]), score([base[k] for k in common])
-    cmp = compare(base_rep, cand_rep)
+def _matched(candidate, baseline):
+    """Accuracy comparison on the samples where BOTH made a scorable prediction."""
+    def ok(p):
+        return p.predicted in ("up", "down") and p.realized in ("up", "down")
+
+    common = [i for i in range(len(candidate)) if ok(candidate[i]) and ok(baseline[i])]
+    cmp = compare(score([baseline[i] for i in common]), score([candidate[i] for i in common]))
     cmp["matched_samples"] = len(common)
-    res.comparisons = {"persistence_vs_logistic_calibrated": cmp}
-    res.metrics["improvement"] = cmp["delta"]
+    return cmp
+
+
+def _evaluate(conn, run_id, samples, plan, horizon, res):
+    """Fit, calibrate and score every fold. The registered candidate is the LAST
+    fold's model, so the promotion metrics describe that model on its own
+    held-out test block; earlier folds and the pooled out-of-sample test set are
+    reported alongside so one lucky block cannot pass unnoticed."""
+    as_of = [s.as_of for s in samples]
+    label_at = [s.label_at for s in samples]
+    pooled = {}  # variant -> out-of-sample test predictions across all folds
+    per_fold = []
+    for f in plan:
+        assert_no_overlap(f, as_of, label_at)  # defence in depth; walk_forward checks too
+        k = f.index + 1
+        segments = {"train": [samples[i] for i in f.train], "validation": [samples[i] for i in f.validation],
+                    "test": [samples[i] for i in f.test]}
+        lr, calibrator, train_rows, variants = _fit_fold(k, segments["train"], segments["validation"])
+        preds = {}
+        for name, fn in variants.items():
+            for seg, rows in segments.items():
+                p = _predict(fn, rows)
+                rep = score(p)
+                preds[(name, seg)] = (p, rep)
+                _store(conn, run_id, f"f{k}:{seg}", name, rep)
+            pooled.setdefault(name, []).extend(preds[(name, "test")][0])
+        per_fold.append({"fold": k, "segments": segments, "preds": preds, "lr": lr,
+                         "calibrator": calibrator, "train_rows": train_rows})
+    oos = {}
+    for name, p in pooled.items():
+        oos[name] = score(p)
+        _store(conn, run_id, "oos:test", name, oos[name])
+
+    last = per_fold[-1]
+    cand = last["preds"][("logistic_calibrated", "test")]
+    test_rep = cand[1]
+    best = compare_best(cand[0], {b: last["preds"][(b, "test")][0] for b in BASELINES})
+    res.comparisons = {
+        "persistence_vs_logistic_calibrated": _matched(cand[0], last["preds"][("baseline_persistence", "test")][0]),
+        "class_frequency_vs_logistic_calibrated": _matched(
+            cand[0], last["preds"][("baseline_class_frequency", "test")][0]),
+        "best_baseline": best,
+        "oos_best_baseline": compare_best(pooled["logistic_calibrated"], {b: pooled[b] for b in BASELINES}),
+    }
+    res.metrics = {
+        "folds": len(plan),
+        "train_samples": len(last["segments"]["train"]),
+        "validation_samples": len(last["segments"]["validation"]),
+        "test_samples": len(last["segments"]["test"]),
+        "segment_test": test_rep.to_dict(),
+        "calibration_error": test_rep.calibration_error,  # held-out test, never the calibration set
+        "calibrated": last["calibrator"] is not None,
+        "coverage": test_rep.coverage,
+        "improvement": best["delta"],
+        "walk_forward": {
+            "pooled_test": oos["logistic_calibrated"].to_dict(),
+            "per_fold": [{"fold": pf["fold"], "test_samples": len(pf["segments"]["test"]),
+                          "accuracy": pf["preds"][("logistic_calibrated", "test")][1].accuracy,
+                          "calibration_error": pf["preds"][("logistic_calibrated", "test")][1].calibration_error}
+                         for pf in per_fold],
+        },
+    }
 
     version = hashlib.sha256(f"{run_id}|model".encode()).hexdigest()[:10]
     spec = {
-        "horizon": horizon, "asset_class": _class_of(conn, run_id), "train_rows": len(tr),
-        "calibrated_on": "validation", "model": lr.to_spec(),
-        "calibrator": calibrator.to_spec() if calibrator else None, "evaluation_run": run_id,
+        "horizon": horizon, "asset_class": _class_of(conn, run_id), "train_rows": last["train_rows"],
+        "calibrated_on": "validation", "fold": last["fold"], "model": last["lr"].to_spec(),
+        "calibrator": last["calibrator"].to_spec() if last["calibrator"] else None, "evaluation_run": run_id,
     }
     register_candidate(conn, f"logistic_{spec['asset_class']}", version, spec,
                        cues={"metrics": res.metrics, "comparisons": res.comparisons})

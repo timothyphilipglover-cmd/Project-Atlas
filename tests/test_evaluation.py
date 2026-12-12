@@ -9,11 +9,11 @@ from market_intelligence.data.ingest import ingest
 from market_intelligence.data.store import load_series
 from market_intelligence.evaluation.harness import build_samples, drift_report, run_evaluation
 from market_intelligence.evaluation.learned import LogisticRegression, PlattCalibrator
-from market_intelligence.evaluation.metrics import Scored, compare, reliability, score, wilson
+from market_intelligence.evaluation.metrics import Scored, compare, compare_best, reliability, score, wilson
 from market_intelligence.evaluation.outcomes import resolve_due, summarise
 from market_intelligence.evaluation.registry import (PROMOTION_CRITERIA, promote, register_candidate,
                                                      rollback)
-from market_intelligence.evaluation.splits import (assert_no_overlap, purged_split, walk_forward)
+from market_intelligence.evaluation.splits import Fold, LeakageError, assert_no_overlap, walk_forward
 from market_intelligence.forecasts.engine import AnalysisSettings, analyze
 from market_intelligence.forecasts.store import latest_forecasts
 from market_intelligence.providers import FixtureProvider
@@ -75,32 +75,92 @@ def test_comparison_flags_sparse():
     assert compare(base, cand)["verdict"] == "insufficient samples"
 
 
+def test_best_baseline_comparison_uses_the_strongest_baseline_on_matched_samples():
+    realized = ["up", "up", "down", "up", "down"]
+    cand = [Scored(p, r) for p, r in zip(["up", "down", "down", "down", "up"], realized)]
+    persistence = [Scored(p, r) for p, r in zip(["down", "down", "up", "up", "neutral"], realized)]
+    frequency = [Scored(p, r) for p, r in zip(["up", "up", "up", "up", "up"], realized)]
+    out = compare_best(cand, {"baseline_persistence": persistence, "baseline_class_frequency": frequency})
+    # sample 5 is excluded: persistence made no directional call there
+    assert out["matched_samples"] == 4
+    assert out["baselines"] == {"baseline_persistence": 0.25, "baseline_class_frequency": 0.75}
+    assert out["best_baseline"] == "baseline_class_frequency"
+    assert out["candidate_accuracy"] == 0.5 and out["delta"] == -0.25
+
+
 # --- splits -------------------------------------------------------------------
+# Splits work on TIME, not row positions: samples from several assets share a
+# timestamp, and a label is only known at its endpoint time (audit finding A1).
 
-def test_purged_split_has_no_label_overlap():
-    fold = purged_split(1000, purge=3, train_frac=0.6, val_frac=0.2)
-    assert max(fold.train) + 3 < min(fold.validation)
-    assert max(fold.validation) + 3 < min(fold.test)
-    assert_no_overlap(fold, 3)
+DAY0 = datetime(2024, 1, 1, 21, tzinfo=timezone.utc)
 
 
-def test_purge_zero_would_overlap():
-    fold = purged_split(1000, purge=0)
-    with pytest.raises(ValueError, match="overlap"):
-        assert_no_overlap(fold, 3)
+def pooled(n_dates=100, assets=3, horizon=5):
+    """`assets` samples per date; each label becomes known `horizon` dates later."""
+    as_of, label_at = [], []
+    for d in range(n_dates):
+        for _ in range(assets):
+            as_of.append(DAY0 + timedelta(days=d))
+            label_at.append(DAY0 + timedelta(days=d + horizon))
+    return as_of, label_at
 
 
-def test_walk_forward_folds_expand_and_never_reuse_test():
-    folds = walk_forward(1000, purge=2, folds=3)
+def dates(idx, as_of):
+    return sorted({(as_of[i] - DAY0).days for i in idx})
+
+
+def test_walk_forward_purges_by_label_time_not_rows():
+    as_of, label_at = pooled()
+    folds = walk_forward(as_of, label_at, folds=2, test_frac=0.3, val_share=0.25)
+    # Hand-derived: 100 dates, test region = dates 70..99 in two blocks of 15.
+    # Fold 1: validation window 53..69, train window 0..52. Purge: a train label
+    # (d+5) must be known before day 53 -> d <= 47; a validation label before
+    # day 70 -> d <= 64.
+    assert [(len(f.train), len(f.validation), len(f.test)) for f in folds] == [(144, 36, 45), (177, 48, 45)]
+    f1 = folds[0]
+    assert dates(f1.train, as_of) == list(range(0, 48))
+    assert dates(f1.validation, as_of) == list(range(53, 65))
+    assert dates(f1.test, as_of) == list(range(70, 85))
+    assert f1.purged == {"train": 15, "validation": 15}
+
+
+def test_walk_forward_never_splits_a_timestamp_across_segments():
+    as_of, label_at = pooled(n_dates=101, assets=4, horizon=1)
+    for f in walk_forward(as_of, label_at, folds=3):
+        segs = [set(dates(x, as_of)) for x in (f.train, f.validation, f.test)]
+        assert not (segs[0] & segs[1]) and not (segs[1] & segs[2]) and not (segs[0] & segs[2])
+
+
+def test_walk_forward_folds_expand_and_test_blocks_are_disjoint():
+    as_of, label_at = pooled()
+    folds = walk_forward(as_of, label_at, folds=3)
     assert [len(f.train) for f in folds] == sorted(len(f.train) for f in folds)
+    tests = [set(f.test) for f in folds]
+    assert not (tests[0] & tests[1]) and not (tests[1] & tests[2]) and not (tests[0] & tests[2])
     for f in folds:
-        assert_no_overlap(f, 2)
-        assert not set(f.test) & set(f.train) and not set(f.test) & set(f.validation)
+        assert_no_overlap(f, as_of, label_at)
 
 
-def test_split_rejects_tiny_inputs():
-    with pytest.raises(ValueError):
-        purged_split(20, 1)
+def test_embargo_widens_the_gap_beyond_the_purge():
+    as_of, label_at = pooled()
+    f1 = walk_forward(as_of, label_at, folds=2, test_frac=0.3, val_share=0.25, embargo=2)[0]
+    # labels must now be known 2 dates before the next segment starts
+    assert dates(f1.train, as_of)[-1] == 45 and dates(f1.validation, as_of)[-1] == 62
+
+
+def test_overlap_guard_rejects_a_leaky_fold():
+    as_of, label_at = pooled()
+    # train ends on day 52 whose label (day 57) is known after validation starts (day 53)
+    leaky = Fold(0, train=list(range(0, 53 * 3)), validation=list(range(53 * 3, 65 * 3)),
+                 test=list(range(70 * 3, 85 * 3)))
+    with pytest.raises(LeakageError, match="train"):
+        assert_no_overlap(leaky, as_of, label_at)
+
+
+def test_split_rejects_too_few_dates():
+    as_of, label_at = pooled(n_dates=12, assets=5)
+    with pytest.raises(ValueError, match="too few dates"):
+        walk_forward(as_of, label_at, folds=3)
 
 
 # --- learned model -------------------------------------------------------------
@@ -222,22 +282,126 @@ def test_missing_endpoint_inside_grace_stays_pending(seeded):
 # --- harness, promotion, rollback ---------------------------------------------
 
 def test_end_to_end_historical_evaluation(seeded):
-    res = run_evaluation(seeded, "stock", 1, NOW)
+    res = run_evaluation(seeded, "stock", 1, NOW, folds=3)
     assert res.status == "ok", res.note
-    assert res.samples > 500 and res.registered
+    assert res.registered
     m = res.metrics
-    assert m["test_samples"] > 100 and m["segment_test"]["accuracy"] is not None
-    assert m["calibration_error"] is not None
-    assert res.comparisons["persistence_vs_logistic_calibrated"]["matched_samples"] > 100
+    assert m["folds"] == 3 and m["segment_test"]["accuracy"] is not None
+    assert m["calibration_error"] is not None and m["calibrated"] is True
     run = seeded.execute("SELECT * FROM evaluation_runs").fetchone()
     criteria = json.loads(run["criteria_json"])
     assert criteria == PROMOTION_CRITERIA  # predeclared, stored before results
+    manifest = json.loads(run["manifest_json"])
+    assert manifest["folds"] == 3 and len(manifest["fold_windows"]) == 3  # what actually ran
+    assert manifest["purge"] == "label known before next segment starts" and manifest["embargo"] == 0
     variants = {r[0] for r in seeded.execute("SELECT DISTINCT variant FROM evaluation_results")}
     assert variants == {"baseline_persistence", "baseline_class_frequency", "logistic_raw",
                         "logistic_calibrated"}
-    assert {r[0] for r in seeded.execute("SELECT DISTINCT segment FROM evaluation_results")} == {
-        "train", "validation", "test"}
-    del m
+    segments = {r[0] for r in seeded.execute("SELECT DISTINCT segment FROM evaluation_results")}
+    assert segments == {f"f{k}:{seg}" for k in (1, 2, 3) for seg in ("train", "validation", "test")} | {"oos:test"}
+    # criteria judge the registered model = the last fold's model on ITS held-out test block
+    assert m["test_samples"] == manifest["fold_windows"][-1]["test"]["samples"]
+    assert m["train_samples"] == manifest["fold_windows"][-1]["train"]["samples"]
+
+
+def test_harness_folds_never_leak_labels_across_pooled_mixed_venue_assets(repo, conn):
+    """Regression for audit A1: six fixture stocks on XNAS, XNYS, XETR and XTKS.
+    Endpoints are recomputed here from the exchange calendars, independently of
+    the harness, and every earlier-segment label must be known before the next
+    segment's first forecast time."""
+    from market_intelligence.calendars import calendar_for
+    from market_intelligence.evaluation.harness import plan_folds
+    from market_intelligence.fixtures import SAMPLE_ASSETS, read_asset_fixture
+
+    stocks = [s for s in read_asset_fixture(SAMPLE_ASSETS) if s.asset_class == "stock"]
+    repo.add_many(stocks, approve=True)
+    keys = [AssetKey.parse(s.asset_class, s.venue, s.symbol, s.quote_currency) for s in stocks]
+    assert {k.venue for k in keys} >= {"XNAS", "XTKS", "XETR"}
+    ingest(conn, FixtureProvider(), keys, FixedClock(NOW))
+    by_id = {k.asset_id: calendar_for(k.asset_class, k.venue) for k in keys}
+    for h in (1, 5):
+        samples = build_samples(conn, keys, h, 0.0)
+        folds = plan_folds(samples, folds=3)
+
+        def forecast_time(i):
+            s = samples[i]
+            return by_id[s.asset_id].session_close_utc(date.fromisoformat(s.session_date))
+
+        def label_time(i):
+            s = samples[i]
+            cal = by_id[s.asset_id]
+            return cal.session_close_utc(cal.add_sessions(date.fromisoformat(s.session_date), h))
+
+        for f in folds:
+            for earlier, later in ((f.train, f.validation), (f.validation, f.test), (f.train, f.test)):
+                assert max(label_time(i) for i in earlier) < min(forecast_time(i) for i in later), (h, f.index)
+
+
+def test_calibration_error_is_measured_on_held_out_test_data(seeded):
+    res = run_evaluation(seeded, "stock", 1, NOW, folds=3)
+    rows = {(r["segment"], r["variant"]): json.loads(r["metrics_json"]) for r in seeded.execute(
+        "SELECT segment, variant, metrics_json FROM evaluation_results WHERE run_id=?", (res.run_id,))}
+    test_err = rows[("f3:test", "logistic_calibrated")]["calibration_error"]
+    val_err = rows[("f3:validation", "logistic_calibrated")]["calibration_error"]
+    assert test_err != val_err  # otherwise this test could not tell which one was used
+    assert res.metrics["calibration_error"] == test_err
+
+
+def test_improvement_is_measured_against_the_best_baseline(seeded):
+    res = run_evaluation(seeded, "stock", 1, NOW, folds=3)
+    best = res.comparisons["best_baseline"]
+    assert set(best["baselines"]) == {"baseline_persistence", "baseline_class_frequency"}
+    assert best["baseline_accuracy"] == max(best["baselines"].values())
+    assert res.metrics["improvement"] == best["delta"]
+
+
+def test_evaluation_reports_too_few_dates_clearly(seeded):
+    res = run_evaluation(seeded, "stock", 1, NOW, folds=40)
+    assert res.status == "failed" and "too few" in res.note
+
+
+def passing(metrics, **over):
+    """Fabricated metrics that satisfy every declared criterion (mechanics tests only)."""
+    good = dict(improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400,
+                train_samples=400, calibrated=True)
+    return {**metrics, **good, **over}
+
+
+def test_every_declared_criterion_is_enforced(seeded):
+    res = run_evaluation(seeded, "stock", 1, NOW)
+    model_id, version = "logistic_stock", res.registered
+    with pytest.raises(ValueError, match="train samples"):
+        promote(seeded, model_id, version, "tim", passing(res.metrics, train_samples=10), res.run_id)
+    with pytest.raises(ValueError, match="not calibrated"):
+        promote(seeded, model_id, version, "tim", passing(res.metrics, calibrated=False), res.run_id)
+    with pytest.raises(ValueError, match="unknown evaluation run"):
+        promote(seeded, model_id, version, "tim", passing(res.metrics), "no-such-run")
+
+
+def test_cli_promotion_records_the_true_evaluation_run(tmp_path, capsys):
+    from market_intelligence.cli import main
+    from market_intelligence.db import connect, migrate_database
+    from market_intelligence.paths import db_path
+    from market_intelligence.registry import AssetRepository
+
+    d = tmp_path / "data"
+    d.mkdir()
+    conn = connect(db_path(d))
+    migrate_database(conn)
+    repo = AssetRepository(conn, max_assets=50)
+    for key in (AAPL, MSFT):
+        repo.add(AssetSpec(key.asset_class, key.venue, key.symbol, key.quote_currency), approve=True)
+    ingest(conn, FixtureProvider(), [AAPL, MSFT], FixedClock(NOW))
+    res = run_evaluation(conn, "stock", 1, NOW)
+    spec = json.loads(conn.execute("SELECT spec_json FROM model_registry WHERE version=?",
+                                   (res.registered,)).fetchone()[0])
+    register_candidate(conn, "logistic_stock", "approved-copy", spec, cues={"metrics": passing(res.metrics)})
+    conn.close()
+    assert main(["--data-dir", str(d), "models", "promote", "logistic_stock", "approved-copy",
+                 "--approve", "--approved-by", "tester"]) == 0
+    conn = connect(db_path(d))
+    assert conn.execute("SELECT evaluation_run_id FROM model_promotions").fetchone()[0] == res.run_id
+    conn.close()
 
 
 def test_candidate_never_auto_promotes(seeded):
@@ -255,7 +419,7 @@ def test_promotion_requires_approver_and_criteria(seeded):
     weak = dict(res.metrics, improvement=-0.5)
     with pytest.raises(ValueError, match="criteria not met"):
         promote(seeded, model_id, version, "tim", weak, res.run_id)
-    good = dict(res.metrics, improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400)
+    good = passing(res.metrics)
     out = promote(seeded, model_id, version, "tim", good, res.run_id)
     assert out["approved_by"] == "tim"
     row = seeded.execute("SELECT status, gate_json FROM model_registry").fetchone()
@@ -264,7 +428,7 @@ def test_promotion_requires_approver_and_criteria(seeded):
 
 def test_versions_preserved_and_rollback(seeded):
     res = run_evaluation(seeded, "stock", 1, NOW)
-    good = dict(res.metrics, improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400)
+    good = passing(res.metrics)
     promote(seeded, "logistic_stock", res.registered, "tim", good, res.run_id)
     register_candidate(seeded, "logistic_stock", "v2", {"model": {}, "horizon": 1})
     promote(seeded, "logistic_stock", "v2", "tim", good, res.run_id)
@@ -281,7 +445,7 @@ def test_engine_uses_promoted_model_with_calibrated_probabilities(seeded):
     res = run_evaluation(seeded, "stock", 1, NOW)
     with pytest.raises(ValueError):
         promote(seeded, "logistic_stock", res.registered, "tim", res.metrics, res.run_id)
-    good = dict(res.metrics, improvement=0.05, calibration_error=0.01, coverage=1.0, test_samples=400)
+    good = passing(res.metrics)
     promote(seeded, "logistic_stock", res.registered, "tim", good, res.run_id)
     analyze(seeded, [AAPL], datetime(2025, 7, 1, 23, tzinfo=timezone.utc), AnalysisSettings())
     rows = [r for r in latest_forecasts(seeded, AAPL.asset_id) if r["model_role"] == "active"]

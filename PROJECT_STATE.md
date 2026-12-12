@@ -199,6 +199,10 @@ inspection command.
   Crypto h3 → 490 test samples, 0.504 vs 0.498. **These are synthetic-data results and
   are not evidence of predictive skill.** Tests prove later rows cannot change earlier
   features and that purged splits cannot leak overlapping labels.
+  **Correction (audit 2026-12-12, A1):** the last claim was false. The purge counted rows,
+  not time, so pooled multi-asset samples leaked labels across segments, and the guard
+  checked the same row arithmetic. The numbers above were produced by that leaky split
+  and by in-sample calibration error. Superseded by "Evaluation integrity" below.
 
 ---
 
@@ -327,10 +331,10 @@ Legend: PASS = verified by observed test or command output · PARTIAL · NOT TES
 | Data | No duplicate records | PASS | unique constraints, conflict detection, alert dedupe tests |
 | Data | Offline fixtures | PASS | whole suite + demo run offline |
 | Forecasts | Separate 1–5 day records | PASS | e2e: 15 records = 3 assets × 5 horizons |
-| Forecasts | Reproducible as-of inputs, no leakage | PASS | `test_no_lookahead_features_identical_with_future_data`, purged splits |
+| Forecasts | Reproducible as-of inputs, no leakage | PARTIAL | forecast features: `test_no_lookahead_features_identical_with_future_data`; evaluation splits fixed after audit A1 (time-purged); research modules still ignore `as_of` (A5) |
 | Forecasts | No fabricated confidence; explicit abstentions | PASS | e2e asserts `probability_up` is NULL unless calibrated; no STRONG without a gate |
 | Forecasts | Immutable forecasts and outcomes | PASS | trigger tests (UPDATE/DELETE abort) in e2e |
-| Learning | Chronological evaluation, leakage tests | PASS | `test_evaluation.py` |
+| Learning | Chronological evaluation, leakage tests | PASS (after audit fix) | `test_harness_folds_never_leak_labels_across_pooled_mixed_venue_assets` (was FAIL: row-based purge, A1) |
 | Learning | Baseline comparison, calibration, sample counts | PASS | matched-sample comparisons; SPARSE flag shown on dashboard (e2e) |
 | Learning | Shadow / rollback | PASS | promotion/rollback tests; candidates never auto-promote |
 | Integrations | OpenBB, GS Quant, TradingAgents reviewed | PASS (deferred) | `docs/integrations/oss-evaluation.md` |
@@ -390,3 +394,51 @@ until these blockers are resolved:
 4. Non-US calendars are approximations.
 Unsupported features stay disabled: alerts (opt-in), LaunchAgent (opt-in), Ollama (off),
 Claude (hard-disabled), Legend (inactive), trader-derived features (inactive).
+
+---
+
+## Evaluation integrity — audit roadmap item 1 (2026-12-12) ✅
+Audit report: `docs/audit/Market_Intelligence_Implementation_Audit_2026-12-12.docx` (untracked).
+Fixed defects A1, A3 (scope below) and A4:
+- **Splits purge by time, not rows** (`evaluation/splits.py`). Each sample carries `as_of`
+  (reference session close, UTC) and `label_at` (endpoint session close, UTC). Segments
+  are cut on distinct `as_of` instants, so a timestamp is never split across segments.
+  An earlier-segment sample is kept only if its label is known strictly before the next
+  segment's first forecast time; `embargo` (default 0) widens that by N distinct instants.
+  The guard raises `LeakageError` and runs on every fold. Note that with mixed venues an
+  "instant" is one venue's close, so `--embargo 1` is a fraction of a trading day.
+- **Real expanding walk-forward**: default 3 folds (`mi evaluate run --folds N --embargo N`).
+  The last 30% of instants is split into test blocks, validation is the 25% of instants
+  before each block, and training is everything earlier. Results are stored per fold
+  (`f1:train` … `f3:test`) plus pooled out-of-sample `oos:test`. The manifest records
+  `fold_windows` (from/to/samples/purged), `purge` rule and `embargo`.
+- **Criteria judge the registered model**: the last fold's model, on its own held-out
+  test block. Calibration error is now measured on that test block (it was measured on
+  the validation set the calibrator was fitted to). Improvement is measured against the
+  **best** baseline (persistence or class frequency) on samples all models scored.
+- **Every declared criterion is enforced**: `min_train_samples` and
+  `require_calibrated_probabilities` were declared but unchecked. `promote()` rejects an
+  unknown evaluation run. The CLI records the true run id from the model spec (it recorded
+  `"?"`), and the CLI dry run reuses the registry's criteria check.
+- Observed after the fix (fixture data, 6 stocks on XNAS/XNYS/XETR/XTKS, clock 2026-12-12):
+  h1: 4164 samples, last-fold test accuracy 0.5164 on 426 (CI 0.469–0.5635), calibration
+  error 0.03819, +0.0164 vs best baseline (class frequency 0.5). Pooled over all three test
+  blocks: 0.512 on 1254.
+  h5: 0.4917 on 421, +0.0048, and promotion is blocked ("improvement below declared
+  minimum"). Every label-to-next-segment gap is positive (4.5 h to 14 h). **Synthetic
+  data; not evidence of skill.**
+- Tests: `282 passed in 11.04s` (was 273). New regressions cover time purging on pooled
+  mixed-venue assets (independent recomputation from exchange calendars), embargo,
+  timestamp integrity, the leaky-fold guard, test-segment calibration, the best-baseline
+  comparison, criterion enforcement, the unknown-run check, and the true run id via the CLI.
+
+### Still open from the audit (not addressed here)
+- A2: the gate is hardcoded (0.55 / 2) in `registry.promote` and `active_models`, and
+  `gate_json` is ignored.
+- A3 (rest): `promote()` retires active models of every class, and it still trusts
+  caller-supplied metrics instead of reloading them from the stored run (roadmap item 3).
+- A5: research modules (`_series`, `market_context`) ignore `as_of`, which is look-ahead.
+- A6: `research_candidates` is write-only and unbounded. A7: `provider.latest()` is unused.
+  A8: no `expired` forecast status. A9: no Host/Origin check in `ui/server.py`.
+- Debt: the UI issues SQL directly, contrary to the module boundary in CLAUDE.md.
+

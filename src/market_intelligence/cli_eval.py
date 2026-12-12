@@ -8,28 +8,32 @@ import sys
 from .evaluation.harness import drift_report, run_evaluation
 from .evaluation.metrics import Scored, score
 from .evaluation.outcomes import resolve_due, summarise
-from .evaluation.registry import PROMOTION_CRITERIA, promote, rollback
-from .evaluation.splits import purged_split
+from .evaluation.registry import PROMOTION_CRITERIA, _criteria_failures, promote, rollback
 
 
 def cmd_evaluate(ctx) -> int:
     a = ctx.args
     res = run_evaluation(ctx.conn, a.asset_class, a.horizon, ctx.clock.now(),
                          band=ctx.config.analysis.neutral_return_band,
-                         provider_order=ctx.config.providers.enabled)
+                         provider_order=ctx.config.providers.enabled, folds=a.folds, embargo=a.embargo)
     if res.status != "ok":
         print(f"evaluation failed: {res.note}", file=sys.stderr)
         return 2
     m = res.metrics
     t = m["segment_test"]
-    cmp = res.comparisons["persistence_vs_logistic_calibrated"]
+    best = res.comparisons["best_baseline"]
+    oos = m["walk_forward"]["pooled_test"]
+    folds = "; ".join(f"f{f['fold']} acc={f['accuracy']} n={f['test_samples']}" for f in m["walk_forward"]["per_fold"])
     text = (
-        f"run {res.run_id} ({a.asset_class}, horizon {a.horizon}): {res.samples} samples "
-        f"[train {m['train_samples']} / val {m['validation_samples']} / test {m['test_samples']}]\n"
-        f"  test accuracy {t['accuracy']} (95% CI {t['accuracy_ci']}) on {t['evaluated']} scored, "
+        f"run {res.run_id} ({a.asset_class}, horizon {a.horizon}): {res.samples} samples, "
+        f"{m['folds']} walk-forward folds purged by label time (embargo {a.embargo})\n"
+        f"  registered model = last fold [train {m['train_samples']} / val {m['validation_samples']} / "
+        f"test {m['test_samples']}]\n"
+        f"  its held-out test: accuracy {t['accuracy']} (95% CI {t['accuracy_ci']}) on {t['evaluated']} scored, "
         f"coverage {t['coverage']}, Brier {t['brier']}, calibration error {m['calibration_error']}\n"
-        f"  vs persistence on {cmp['matched_samples']} matched samples: {cmp['verdict']} "
-        f"(baseline {cmp['baseline_accuracy']}, candidate {cmp['candidate_accuracy']})"
+        f"  vs best baseline ({best['best_baseline']}) on {best['matched_samples']} matched samples: "
+        f"baseline {best['baseline_accuracy']}, candidate {best['candidate_accuracy']}, delta {best['delta']}\n"
+        f"  all folds' test blocks: accuracy {oos['accuracy']} on {oos['evaluated']} scored ({folds})"
         + ("\n  SPARSE — not interpretable" if t["sparse"] else "")
         + f"\n  candidate registered as logistic_{a.asset_class}@{res.registered} (status: candidate; "
           "promotion requires `mi models promote --approve`)"
@@ -51,7 +55,7 @@ def cmd_results(ctx) -> int:
         out.append({"run": r["run_id"], "segment": r["segment"], "variant": r["variant"],
                     "accuracy": m["accuracy"], "brier": m["brier"], "samples": m["evaluated"],
                     "sparse": bool(r["sparse"])})
-    lines = [f"{o['run']:<20} {o['segment']:<10} {o['variant']:<26} acc={o['accuracy']} "
+    lines = [f"{o['run']:<20} {o['segment']:<14} {o['variant']:<26} acc={o['accuracy']} "
              f"brier={o['brier']} n={o['samples']}" + (" SPARSE" if o["sparse"] else "") for o in out]
     ctx.emit(out, "\n".join(lines) or "no evaluation results")
     return 0
@@ -84,23 +88,15 @@ def cmd_promote(ctx) -> int:
         print("error: model not found", file=sys.stderr)
         return 9
     cues = json.loads(row["notes"] or "{}")
+    run_id = json.loads(row["spec_json"] or "{}").get("evaluation_run")
     if not a.approve:
-        fails = []
-        criteria = PROMOTION_CRITERIA
-        m = cues.get("metrics", {})
-        if m.get("test_samples", 0) < criteria["min_test_samples"]:
-            fails.append(f"test samples {m.get('test_samples', 0)} < {criteria['min_test_samples']}")
-        if m.get("improvement", 0) < criteria["min_improvement_over_best_baseline_accuracy"]:
-            fails.append("improvement over best baseline below declared minimum")
-        if (m.get("calibration_error") or 1) > criteria["max_calibration_error"]:
-            fails.append("calibration error above maximum")
+        fails = _criteria_failures(cues.get("metrics", {}), PROMOTION_CRITERIA)
         print("Would promote " + a.model_id + "@" + a.version + " (recorded predeclared criteria).\n"
               + ("Blocking: " + "; ".join(fails) if fails else "Criteria appear satisfied.")
               + "\nRe-run with --approve to promote.", file=sys.stderr)
         return 3
     try:
-        res = promote(ctx.conn, a.model_id, a.version, a.approved_by, cues.get("metrics", {}),
-                      cues.get("metrics", {}).get("evaluation_run", "?"))
+        res = promote(ctx.conn, a.model_id, a.version, a.approved_by, cues.get("metrics", {}), run_id)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 5
@@ -148,6 +144,9 @@ def register(sub) -> None:
     run = ev.add_parser("run")
     run.add_argument("--class", dest="asset_class", choices=["stock", "crypto"], required=True)
     run.add_argument("--horizon", type=int, choices=[1, 2, 3, 4, 5], required=True)
+    run.add_argument("--folds", type=int, default=3, help="expanding walk-forward folds (default 3)")
+    run.add_argument("--embargo", type=int, default=0,
+                     help="extra distinct timestamps between a label becoming known and the next segment")
     run.set_defaults(fn=cmd_evaluate)
     res = ev.add_parser("results")
     res.add_argument("--run")

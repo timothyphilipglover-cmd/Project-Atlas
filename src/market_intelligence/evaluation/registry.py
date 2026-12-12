@@ -117,6 +117,8 @@ def promote(conn, model_id: str, version: str, approved_by: str, metrics: dict, 
     fails = _criteria_failures(metrics, criteria)
     if fails:
         raise ValueError("criteria not met: " + "; ".join(fails))
+    if conn.execute("SELECT 1 FROM evaluation_runs WHERE run_id=?", (run_id,)).fetchone() is None:
+        raise ValueError(f"unknown evaluation run {run_id!r}; promotion must cite the run that produced the metrics")
     now = utc_iso(datetime.now(timezone.utc))
     prev = conn.execute("SELECT model_id, version FROM model_registry WHERE status='active'").fetchall()
     with write_transaction(conn):
@@ -156,16 +158,22 @@ def rollback(conn, model_id: str, to_version: str, reason: str) -> dict:
 
 
 def _criteria_failures(metrics: dict, c: dict) -> list[str]:
+    """Every declared, machine-checkable criterion. (`manual_approval` is enforced
+    by the approver check in `promote`; `note` is documentation.)"""
     fails = []
+    if metrics.get("train_samples", 0) < c["min_train_samples"]:
+        fails.append(f"train samples {metrics.get('train_samples', 0)} < {c['min_train_samples']}")
     if metrics.get("test_samples", 0) < c["min_test_samples"]:
         fails.append(f"test samples {metrics.get('test_samples', 0)} < {c['min_test_samples']}")
-    if metrics.get("improvement", 0) < c["min_improvement_over_best_baseline_accuracy"]:
+    if (metrics.get("improvement") or 0) < c["min_improvement_over_best_baseline_accuracy"]:
         fails.append("improvement over best baseline below declared minimum")
     err = metrics.get("calibration_error")
     if err is None or err > c["max_calibration_error"]:
         fails.append("calibration error missing or above maximum")
-    if metrics.get("coverage", 0) < c["min_coverage"]:
+    if (metrics.get("coverage") or 0) < c["min_coverage"]:
         fails.append("coverage below minimum")
+    if c.get("require_calibrated_probabilities") and metrics.get("calibrated") is not True:
+        fails.append("probabilities not calibrated")
     return fails
 
 
