@@ -1,6 +1,6 @@
 # PROJECT_STATE — Market Intelligence
 
-_Last updated: 2026-12-12 · audit remediation (A2, A3, A5–A9, UI SQL) · uncommitted_
+_Last updated: 2026-12-12 · Atlas directive (branch feature/atlas-directive) · see the last section_
 
 ## Requirements in scope (spec §02–§05, §21–§23)
 - Research/paper only; no execution pathways of any kind.
@@ -901,3 +901,102 @@ Rehearsal on a `.backup` copy of the real DB:
   backfills never qualify.
 - Model promotion is not yet gated on dataset eligibility; left for the evaluation-harness
   milestone, which owns promotion policy.
+
+
+## Atlas directive (2026-12-12, branch `feature/atlas-directive`)
+
+Directive: `info/ATLAS_DIRECTIVE.md`. Guide: `docs/atlas.md`. Commits on top of 66b08db:
+97565cc (foundation), 7d656e1 (CLI, discovery job), e122793 (dashboard, app, selection sel-2),
+plus the documentation commit that adds this section. Committed locally; not pushed.
+
+### Delivered
+- **Data:** Hyperliquid public Info API adapter (default provider). It covers main-dex
+  crypto perps and HIP-3 markets, with identities, quotes labelled live/delayed/stale/
+  unavailable, and rate-limit spacing. trade.xyz identities come from its specification
+  index (126 markets, snapshot script). The HLXYZ calendar (UTC weekdays, NYSE holidays
+  excluded) means weekend oracle candles are never stored. CoinGecko is used for name
+  checks with attribution. Tiingo is gated on a Power plan. Legend stays inactive.
+- **Groups:** migration 0013 adds `watch_group` (personal 40 / atlas 10), with caps in the
+  repository and in triggers. The owner-list allocation is reported and never silently
+  dropped. Atlas selection follows rules sel-2: documented weights, turnover control, a
+  reason per decision that names its drivers, a full history, reservations for undecided
+  owner entries, and auto-management only by owner opt-in.
+- **Research states:** BUY/SELL/HOLD/NO ACTION for users, with STRONG_* kept internal. Colour
+  appears only for validated states. "NOT CALIBRATED" is shown instead of a number.
+  trade.xyz horizons count sessions.
+- **Notifications:** validated BUY/SELL only, with a runtime on/off switch, per-asset mutes,
+  stale and expired forecasts skipped, a recorded permission status, a notification centre
+  with unread count, and a test notification.
+- **UI:** Overview / Markets / Intelligence / Performance / Settings, notification centre and
+  compare view. Every button is a working POST action protected by a token and loopback
+  Host/Origin checks. Charts draw stored data only.
+- **App:** `macos/Atlas` (Swift, AppKit + WKWebView, universal binary, ad hoc signed). It runs
+  its own dashboard process on a free loopback port and stops it on quit, SIGTERM or crash.
+  It has a native menu (⌘1–⌘6, ⌘F, ⌘R).
+- **Service:** daily discovery job. The LaunchAgent install, run and uninstall cycle was
+  verified on macOS 14.
+- **Trader research:** `traders fetch ADDRESS`. Public Hyperliquid fills are rebuilt into round
+  trips and given a descriptive study. Nothing is ranked or copied.
+- **OSS review:** TradingAgents REJECT, OpenBB DEFER, GS Quant PARTIALLY REUSE (conventions
+  only). See `docs/integrations/oss-evaluation.md`.
+
+### Live checks (scratch data directory, real network, 2026-12-12)
+| Check | Result |
+|---|---|
+| `allocation resolve` | 41 entries → 37 distinct instruments; 3 need a decision (MSRT, SPACEX, AMIS); SOLANA = alias of SOL |
+| `allocation confirm --approve` | 37 added to the personal group |
+| `data ingest` (hyperliquid) | 37 instruments, 13,919 bars, 0 rejected, 43 s |
+| `data quotes` | 37 live; trade.xyz quotes labelled "venue internal oracle (underlying market closed)" on Saturday |
+| `analyze` | 185 forecasts, all NO ACTION (no promoted model; correct) |
+| `atlas select` (sel-1) | **defect found:** 11 trade.xyz markets rejected for holiday-weekend "gaps"; fixed in sel-2 |
+| `atlas select` (sel-2) | 322 markets → 22 eligible → 10 proposed; markets reserved for MSRT/SPACEX excluded |
+| `evaluate run --class crypto --validated` h1 | accuracy 0.501 (CI 0.482–0.520) vs class-frequency baseline 0.530 on matched samples, delta −0.028 |
+| same, h5 | 0.548 vs baseline 0.604, delta −0.056 |
+| `models promote` (dry run) | blocked: "improvement over best baseline below declared minimum" |
+
+The model has **no demonstrated edge** on this data, so strong states correctly stay
+disabled. The data is backfilled, so it is not point-in-time; the evaluation note says so.
+
+### macOS verification (macOS 14.8 VM, Intel)
+- `macos/build-app.sh` builds a universal Atlas.app with no compiler warnings, and
+  `codesign -dv` shows the bundle id com.projectatlas.app.
+- The app opened, started its dashboard and loaded the pages. ⌘5 navigation worked. The
+  "Send a test notification" POST from inside the app was delivered (permission →
+  allowed).
+- Lifecycle: after SIGTERM, SIGKILL and relaunch, no stray dashboard process remained. The
+  first build had left one; fixed with a parent watchdog plus SIGTERM handling.
+- LaunchAgent: `service install --approve` led to launchd running the service with a tick
+  and no failures. `service uninstall` unloaded it.
+- **Not verified:** Apple-silicon hardware (the arm64 slice was built but not run), and a
+  login/logout cycle.
+
+### Measured resources (`docs/benchmarks/2026-12-12-atlas-macos14-vm.json`)
+On the macOS VM, one full service tick including daily discovery used 0.49 s of CPU and
+36.6 MB peak memory; its 86 s of wall time is rate-limit spacing. The service under launchd
+used 26 MB, the dashboard 32 MB, and Atlas.app 48 MB plus WebKit helpers (about 13–55 MB
+each). The target M4 Pro was not available for measurement.
+
+### Owner decisions needed
+1. The list has **41 entries, not 40**. Remove one, or accept 37 distinct instruments plus decisions.
+2. **MSRT**: no market matches. Did you mean xyz:MSTR (MicroStrategy)? Other similar
+   tickers: xyz:MSFT, HMSTR.
+3. **SPACEX**: only a delisted Ventuals market matches. Use xyz:SPCX (trade.xyz, "Converted"
+   to the listed-stock perp), or remove it.
+4. **AMIS**: no match. Closest live ticker km:XIAOMI. Which instrument did you mean?
+5. **SOLANA** is the same instrument as SOL and is counted once. Confirm, or name another.
+6. **ZETA**: the Hyperliquid market is ZetaChain (crypto). Zeta Global (NYSE) is not listed.
+7. **Terms:** Hyperliquid's Interface terms exclude US and Ontario persons, and Legend's
+   trading features exclude the US. Decide whether you are affected before relying on the data.
+8. **Tiingo:** listed stocks need a Power plan if you want exchange data in addition to
+   trade.xyz perps.
+9. **Atlas auto-management:** off by default. Turn it on to let the service apply each daily
+   selection to the Atlas group.
+
+### Remaining limitations
+- No model passes promotion on current data, so no BUY/SELL can appear until one does.
+- trade.xyz commodity, index and non-US markets use the NYSE weekday calendar as an
+  approximation.
+- Notifications go through `osascript`, so macOS lists them under Script Editor rather than
+  Atlas.
+- The app is signed ad hoc. Gatekeeper may ask once; notarisation needs a developer account.
+- The directive's tables were flattened when converted to `info/ATLAS_DIRECTIVE.md`.

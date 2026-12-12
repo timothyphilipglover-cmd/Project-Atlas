@@ -851,7 +851,7 @@ class Dashboard:
         confirm = self._btn("allocation-confirm", "Confirm all resolved proposals and add them to the watchlist",
                             "/settings#allocation", cls="primary")
         cg = ('<p class="k">Coin-name checks: data provided by CoinGecko (attribution required by its API terms).</p>'
-              if any("name_lookup" in (r["evidence"] or {}) for r in rep["rows"]) else "")
+              if any(isinstance((r["evidence"] or {}).get("name_lookup"), dict) for r in rep["rows"]) else "")
         cols = ["#", "Entry", "Status", "Decision", "Market", "Type", "Evidence", ""]
         open_rows = [row for row, r in zip(rows, rep["rows"]) if r["status"] in allocation.DECISION_STATUSES
                      or (r["status"] in ("resolved", "alias") and not r["confirmed_at"])]

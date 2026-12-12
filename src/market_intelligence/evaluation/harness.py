@@ -212,7 +212,7 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
         " model_version, horizon, asset_class, samples, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (run_id, utc_iso(now), "historical", json.dumps(manifest, sort_keys=True), json.dumps(criteria),
          f"logistic_{asset_class}", "pending", horizon, asset_class, len(samples), "running"))
-    res = EvalResult(run_id, "running", len(samples))
+    res = EvalResult(run_id, "running", len(samples), note=manifest["note"])
     try:
         if plan_error:
             raise ValueError(plan_error)

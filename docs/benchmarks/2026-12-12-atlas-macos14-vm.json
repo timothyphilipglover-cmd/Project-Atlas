@@ -1,0 +1,25 @@
+{
+  "date": "2026-12-12",
+  "what": "Atlas measurements with real Hyperliquid data (37 personal instruments). Not measured on the target MacBook M4 Pro.",
+  "machines": {
+    "macos_vm": "macOS 14.8.9 guest under QEMU/KVM, x86_64 (AMD host), Python 3.12.16 standalone build",
+    "linux_host": "Linux x86_64 development host, Python 3.12 (.venv)"
+  },
+  "measurements": [
+    {"where": "macos_vm", "what": "bin/atlas service once (ingest batch of 10, outcomes, analysis of 10 x 5 horizons, alerts, daily discovery)",
+     "tool": "/usr/bin/time -l", "wall_s": 85.96, "cpu_user_s": 0.40, "cpu_sys_s": 0.09, "max_rss_mb": 36.6,
+     "note": "wall time is dominated by the 2 s spacing between discovery history requests (rate-limit courtesy); CPU is under half a second"},
+    {"where": "macos_vm", "what": "background service under launchd (LaunchAgent), resident memory reported by service status", "rss_mb": 26.2},
+    {"where": "macos_vm", "what": "dashboard server (bin/atlas ui serve) started by Atlas.app", "tool": "ps -o rss", "rss_mb": 31.9},
+    {"where": "macos_vm", "what": "Atlas.app main process", "tool": "ps -o rss", "rss_mb": 48.1},
+    {"where": "macos_vm", "what": "WebKit helper processes for the app window (WebContent, Networking, GPU)", "tool": "ps -o rss",
+     "rss_mb_range": [13, 55], "note": "another WebKit app (Diorama) was running in the guest, so the GPU helper's share is not attributable exactly; WebContent for Atlas was about 37 MB"},
+    {"where": "linux_host", "what": "bin/atlas data ingest --provider hyperliquid, 37 instruments, full history", "wall_s": 43.1, "cpu_s": 0.57,
+     "rows": 13919, "rejected": 0, "note": "network-bound"},
+    {"where": "linux_host", "what": "bin/atlas analyze, 37 instruments x 5 horizons (185 forecasts)", "wall_s": 0.49},
+    {"where": "linux_host", "what": "bin/atlas evaluate run --class crypto --horizon 1 (12,145 samples, 3 purged folds)", "wall_s": 8.3},
+    {"where": "linux_host", "what": "bin/atlas atlas select (322 markets, 40 history fetches)", "wall_s_approx": 100,
+     "note": "network and rate-limit spacing; about 800 request weight per minute against a 1200 limit"}
+  ],
+  "budget_note": "On a 16 GB Mac the whole stack (app + WebKit helpers + dashboard + service) stayed under about 200 MB resident in these measurements, and CPU use is short bursts per tick."
+}

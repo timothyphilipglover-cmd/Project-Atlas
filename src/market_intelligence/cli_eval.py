@@ -37,7 +37,7 @@ def cmd_evaluate(ctx) -> int:
         + ("\n  SPARSE — not interpretable" if t["sparse"] else "")
         + f"\n  candidate registered as logistic_{a.asset_class}@{res.registered} (status: candidate; "
           "promotion requires `mi models promote --approve`)"
-        + "\n  fixture/synthetic data: this is not evidence of real predictive skill")
+        + f"\n  {res.note}")
     ctx.emit(res.to_dict(), text)
     return 0
 

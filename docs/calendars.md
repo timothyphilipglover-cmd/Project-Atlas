@@ -1,4 +1,4 @@
-# Trading calendars (cal-2026.12.12)
+# Trading calendars (cal-2026.12.12.2)
 
 Code: `src/market_intelligence/calendars.py`. CLI: `mi calendars`. Dashboard: Settings →
 Trading calendars. New forecasts store `calendar_version` (migration 0011). Ingest runs
@@ -44,6 +44,7 @@ exchange. **Unknown weekdays are never confirmed sessions.**
 | XTKS | **unverified** | none | 09:00–15:30 Asia/Tokyo (not used for sessions) | [JPX calendar](https://www.jpx.co.jp/english/corporate/about-jpx/calendar/index.html) returned HTTP 403 |
 | other venues | **unverified** | none | none | No calendar |
 | CRYPTO24x7 | definition | unbounded | UTC days | Spec convention |
+| HLXYZ | verified (venue convention) | 2024-01-01 – 2028-12-31 | UTC days, weekdays only, NYSE holidays excluded | trade.xyz specification index (2026-12-12): stock and ETF perps track US hours, and outside them the oracle is an internal EMA. Weekend and holiday candles are dropped as non-sessions. Non-US index perps (JP225, KR200, NIFTY) keep their own local holidays, which are not encoded. |
 
 Verified cases are pinned in `tests/test_calendar_coverage.py`:
 - 2025-01-09 closed
@@ -86,3 +87,22 @@ Verified cases are pinned in `tests/test_calendar_coverage.py`:
   price prints a few minutes later; auction times were not retrieved.
 - Unscheduled closures announced after 2026-12-12 are not known until the table is
   updated, which bumps `CALENDAR_SET_VERSION`.
+
+
+## HLXYZ: trade.xyz perpetuals (added 2026-12-12, calendar set cal-2026.12.12.2)
+
+Instruments with venue `HLXYZ` (for example `crypto:HLXYZ:NVDA:USDC`) are perpetual contracts
+that reference US stocks, ETFs, indices and commodities. They trade around the clock, but
+outside the underlying's hours their price comes from the venue's internal oracle, not the
+listed market. Treating those prices as sessions would mix two price sources. So:
+
+- One session per UTC day on weekdays that are not NYSE holidays, verified for the same
+  range as XNYS (2024–2028). Session open and close are 00:00 UTC (`utc_days=True`).
+- Weekend and holiday daily candles are dropped by the Hyperliquid adapter and never stored.
+- Forecast horizons count these sessions (`horizon_unit = session`). An h1 forecast made
+  on Saturday is scored on Monday's bar.
+- Gaps, coverage and annualisation in Atlas discovery use this calendar too (rules sel-2),
+  so a holiday weekend is not a data gap.
+- Limitation: commodity, index and non-US-stock markets on trade.xyz have their own
+  external hours. The NYSE calendar is a uniform approximation for them, and the dashboard
+  states this.

@@ -3,6 +3,17 @@
 Retrieved: 2026-12-12 from GitHub (`gh api` metadata, LICENSE, pyproject/package.json, README, CHANGELOG) and PyPI JSON.
 Nothing was installed. Target environment: stdlib-only Python 3.12 app on a 16 GB M4 Mac (CLAUDE.md says "Runtime is stdlib-only" and "no large dependencies without user approval").
 
+
+## Atlas classification (directive categories, 2026-12-12)
+
+| Project | Classification | What that means here |
+|---|---|---|
+| TradingAgents | **REJECT** (for integration) | Since v1.0.0 it is a Node 22 CLI that sends questions and data to cloud LLMs and needs a Tauric key for market data. Atlas is stdlib Python, local and deterministic. LLM narratives are not validated signals. The part worth having, explicit evidence for and against each view, is already done deterministically: every forecast stores evidence and counter-evidence. Revisit only as an external, opt-in research-text tool whose output is logged and evaluated like any other feature. |
+| OpenBB | **DEFER** | Apache-2.0 and well designed, but it is a large dependency tree (FastAPI, pydantic and about 25 provider packages) and stores provider keys outside the Keychain. Atlas's provider-adapter shape follows the same idea (provider → standard record → router) without the dependency. Reconsider as a separate opt-in process if Atlas needs official macro sources (FRED, ECB, OECD). |
+| GS Quant | **PARTIALLY REUSE** (conventions only, no code) | The package needs institutional Marquee credentials for data and pulls in numpy, pandas, scipy and statsmodels. Atlas reuses only standard formula conventions for returns, rolling realised volatility, annualisation and drawdown, written from scratch in the standard library (`analysis/indicators.py`, the compare view). No gs-quant code is copied or imported. |
+
+None of the three is installed or imported. The runtime stays stdlib-only.
+
 ## Summary table
 
 | | OpenBB (ODP / Platform) | GS Quant | TradingAgents |
@@ -17,7 +28,7 @@ Nothing was installed. Target environment: stdlib-only Python 3.12 app on a 16 G
 | Install footprint | Large: hundreds of MB once transitive deps are counted (estimate, UNVERIFIED). The `openbb` wheel is a 3.9 KB meta-package | gs_quant wheel 1.4 MB plus the scientific stack, likely 150–300 MB (estimate, UNVERIFIED) | Node 22 toolchain plus npm tree, or a curl-pipe-sh binary installer (size UNVERIFIED) |
 | Relevant features | Unified data access (equity, crypto, economy, FRED, SEC, ECB, OECD, …), quantitative and technical routers, REST API and MCP server | `gs_quant.timeseries`: returns, volatility, Sharpe, statistics and technicals on pandas Series. Backtesting. Marquee data and risk | Multi-agent LLM research (Equity, Macro, Quant, Risk agents). Cited answers. PDF/Markdown export. Does **not** place trades |
 | Keys / data | Many providers need their own API keys (e.g. FRED); per-provider requirements UNVERIFIED | Client id and secret "available to institutional clients of Goldman Sachs" (Marquee) for API and data functions | LLM provider key (Tauric, OpenAI, Anthropic, Google, DeepSeek, OpenRouter) or a self-hosted model. **Tauric API key** for market data, filings and news |
-| Recommendation | **Defer** | **Defer** (reference formulas only) | **Defer** |
+| Recommendation (Atlas) | **DEFER** | **PARTIALLY REUSE** (formula conventions only) | **REJECT** for integration |
 
 ## OpenBB (Open Data Platform)
 - Sources: https://github.com/OpenBB-finance/OpenBB/blob/develop/LICENSE · https://github.com/OpenBB-finance/OpenBB/blob/develop/openbb_platform/pyproject.toml · https://github.com/OpenBB-finance/OpenBB/blob/develop/openbb_platform/core/pyproject.toml · https://pypi.org/project/openbb/ · https://docs.openbb.co

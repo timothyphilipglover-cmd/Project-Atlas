@@ -85,3 +85,30 @@ The section 6 candidates were re-reviewed in `docs/providers/decision-record-202
 The manual CSV import was strengthened instead. It refuses a second source for an
 existing series and refuses restricted sources, records file provenance (sha256, size,
 rows, range, export date), and has a dry-run `mi data inspect-csv`.
+
+## 8. Atlas directive review (2026-12-12): Legend stays read-only reference, adapter inactive
+
+Re-read on 2026-12-12 (www.legend.trade/terms "Last Updated: November 28, 2026",
+docs.legend.trade, the Trading API OpenAPI file at trading-api.legend.trade/v1/openapi.json):
+
+- Legend is a social and copy-trading front end that executes on Hyperliquid. Its
+  leaderboards rank Legend users by their on-chain Hyperliquid activity, and its markets
+  include trade.xyz's `xyz:` markets.
+- Its only API is still the account-scoped Trading API. Every data path needs a
+  `tradingKey`. There are no market-data, leaderboard or other-user endpoints.
+- Its terms prohibit "automated tools, bots, or scripts … without Company's express written
+  consent" and "scraping or data-mining". The only automation carve-out is for trading
+  through the Capital API, which Atlas will never use.
+- Its trading features are closed to restricted persons, including anyone in the United
+  States.
+
+What Atlas does instead:
+- **Market data** comes from Hyperliquid's public Info API (`docs/providers/hyperliquid.md`).
+  These are the same markets Legend shows.
+- **Selected-trader research:** the owner supplies a public Hyperliquid address, for
+  example one a Legend trader has published, and runs
+  `bin/atlas traders fetch 0x… --name LABEL`. That reads the address's fills from
+  Hyperliquid's public data. Nothing is read from Legend, and nothing is copied, ranked
+  or traded. Derived features stay inactive until independently validated.
+- The `legend` adapter remains registered as `unverified` and disabled. It has no network
+  code and no key handling.

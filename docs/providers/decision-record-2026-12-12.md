@@ -226,3 +226,28 @@ Code: `src/market_intelligence/data/manual_import.py`, which wraps `ManualCsvPro
    before importing Stooq downloads.
 3. Name another source with published, permissive terms (for example an official exchange
    download you are licensed to store), and it can be reviewed with the same checklist.
+
+
+## Update (Atlas directive, 2026-12-12): Hyperliquid public Info API activated
+
+The Atlas directive asks for a verified, permitted provider with live, delayed, stale and
+unavailable labels. The Hyperliquid public Info API was reviewed against the same rule and
+is now the default provider (`docs/providers/hyperliquid.md`):
+
+- **Access:** documented, unauthenticated, read-only `POST /info` with published rate limits
+  (1200 weight/min per IP). No account, key or wallet is involved.
+- **Terms:** the Terms of Use (2026-06-15) cover the app.hyperliquid.xyz Interface. They do
+  not restrict the API or storing data, and the docs invite users to record historical
+  data themselves. Bots that exceed reasonable use are prohibited; Atlas stays inside the
+  limits. **Open item for the owner:** the Interface is not available to US or Ontario
+  persons. Whether the owner is covered by that must be decided by the owner.
+- **Coverage:** main-dex crypto perpetuals and HIP-3 markets. trade.xyz markets are perps
+  that reference stocks, ETFs, indices and commodities. They are labelled as such, priced by
+  an internal oracle outside the underlying's hours, and stored on a weekday calendar.
+- **CoinGecko** is used only for name checks during allocation resolution, with attribution
+  (`docs/providers/coingecko.md`).
+- **Tiingo** stays disabled unless the owner states a Power plan, because the free plan
+  forbids storage and backtesting (`docs/providers/tiingo.md`).
+- **Legend** stays inactive (`docs/providers/legend.md` §8).
+
+Manual CSV import and the fixture adapter are unchanged.
