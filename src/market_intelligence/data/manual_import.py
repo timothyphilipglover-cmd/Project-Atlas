@@ -15,7 +15,9 @@ Nothing here touches the network or the watchlist.
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import re
 import sqlite3
 from datetime import date, datetime
@@ -28,7 +30,8 @@ from ..providers.base import ProviderError
 from ..providers.manual_csv import ManualCsvProvider
 from ..registry import AssetKey
 from .ingest import IngestReport, ingest
-from .validation import validate_rows
+from .store import series_basis
+from .validation import ADJUSTMENTS, validate_rows
 
 MAX_BYTES = 16 * 1024 * 1024
 EARLIEST = date(1900, 1, 1)
@@ -109,7 +112,11 @@ def import_csv(
     permitted: bool,
     clock: Clock,
     exported_on: date | None = None,
+    adjustment: str | None = None,
 ) -> IngestReport:
+    """`adjustment` declares how the file's prices are adjusted ('none', 'split' or
+    'split_dividend'). It is required unless the file has an `adjustment` column: the
+    importer never guesses, because adjusted and unadjusted prices must not be mixed."""
     source = source.strip()
     if not permitted:
         raise ImportRefused("manual imports need explicit permission (--permitted): confirm you "
@@ -127,14 +134,48 @@ def import_csv(
             "importing from the same source.")
     text, provenance = _read(path)
     rows, _ = _parse(path, text, key, source)
+    basis = _declared_basis(text, adjustment)
+    stored = series_basis(conn, key.asset_id, "manual")
+    if stored and basis and stored != basis:
+        raise ImportRefused(
+            f"{key.asset_id} manual prices are stored with adjustment {stored!r}; this file is {basis!r}. "
+            "Adjusted and unadjusted prices are never mixed in one series.")
     first, last = _date_range(rows or [])
     provenance.update({
         "source": source, "permitted_by_user": True,
         "rows": len(rows) if rows is not None else None, "first": first, "last": last,
         "exported_on": exported_on.isoformat() if exported_on else None,
+        "adjustment": basis or "per-row column",
     })
-    provider = ManualCsvProvider(path, key, source, content=text)
+    provider = ManualCsvProvider(path, key, source, content=text, adjustment=adjustment or "none")
     return ingest(conn, provider, [key], clock, start=EARLIEST, provenance=provenance)
+
+
+def _file_adjustments(text: str) -> set[str] | None:
+    """Values in the file's `adjustment` column, or None if it has no such column."""
+    lines = [ln for ln in io.StringIO(text.removeprefix("﻿"), newline="") if not ln.lstrip().startswith("#")]
+    reader = csv.DictReader(lines)
+    names = {(f or "").strip().lower(): f for f in reader.fieldnames or []}
+    if "adjustment" not in names:
+        return None
+    return {(r.get(names["adjustment"]) or "").strip() for r in reader} - {""}
+
+
+def _declared_basis(text: str, adjustment: str | None) -> str | None:
+    if adjustment is not None and adjustment not in ADJUSTMENTS:
+        raise ImportRefused(f"--adjustment must be one of {', '.join(ADJUSTMENTS)}")
+    in_file = _file_adjustments(text)
+    if adjustment is None and not in_file:
+        raise ImportRefused(
+            "declare how the prices are adjusted with --adjustment none|split|split_dividend "
+            "(see your export's documentation: 'none' = as traded, 'split' = split-adjusted, "
+            "'split_dividend' = split- and dividend-adjusted). The importer never guesses.")
+    if adjustment is not None and in_file and in_file != {adjustment}:
+        raise ImportRefused(f"the file's adjustment column says {sorted(in_file)} but --adjustment "
+                            f"{adjustment} was declared")
+    if adjustment is not None:
+        return adjustment
+    return next(iter(in_file)) if len(in_file) == 1 else None
 
 
 def inspect_csv(

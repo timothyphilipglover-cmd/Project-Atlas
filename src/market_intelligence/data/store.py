@@ -48,6 +48,14 @@ def preferred_provider(conn: sqlite3.Connection, asset_id: str, order: tuple[str
     return sorted(have)[0] if have else None
 
 
+def series_basis(conn: sqlite3.Connection, asset_id: str, provider: str) -> str | None:
+    """The adjustment basis of one stored series: 'none', 'split' or 'split_dividend';
+    'mixed' if (legacy) rows disagree; None if the series is empty."""
+    found = [r[0] for r in conn.execute(
+        "SELECT DISTINCT adjustment FROM observations WHERE asset_id=? AND provider=?", (asset_id, provider))]
+    return found[0] if len(found) == 1 else ("mixed" if found else None)
+
+
 def load_series(
     conn: sqlite3.Connection,
     asset_id: str,

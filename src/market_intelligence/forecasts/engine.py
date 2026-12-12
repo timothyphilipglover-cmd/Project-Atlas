@@ -17,7 +17,8 @@ from ..analysis.context import group_signals, regimes, split_evidence
 from ..analysis.features import FEATURE_VERSION, feature_table, snapshot
 from ..calendars import CalendarUnknown, calendar_for, calendar_version
 from ..clock import utc_iso
-from ..data.store import assess_freshness, load_series, preferred_provider
+from ..data.corporate_actions import adjusted_series
+from ..data.store import assess_freshness, preferred_provider
 from ..db.connection import write_transaction
 from ..registry import AssetKey
 from .candidates import record_candidates
@@ -106,11 +107,17 @@ def analyze(
     run_id = "run_" + hashlib.sha256(f"{utc_iso(as_of)}|{kind}|{settings.hash()}|{datetime.now()}".encode()).hexdigest()[:16]
     report = AnalysisReport(run_id, utc_iso(as_of))
 
-    # Load as-of series once; compute class context (relative strength).
-    series = {}
+    # Load as-of series once; compute class context (relative strength). Stocks on an
+    # unadjusted series are back-adjusted from their recorded corporate actions; the
+    # derived-series info is kept beside the tuple, which callers do not change.
+    series, series_info = {}, {}
     for key in keys:
         provider = preferred_provider(conn, key.asset_id, settings.provider_order)
-        bars = load_series(conn, key.asset_id, provider, as_of) if provider else []
+        if provider:
+            bars, info = adjusted_series(conn, key, provider, as_of)
+            series_info[key.asset_id] = info
+        else:
+            bars = []
         ppy = 252 if key.asset_class == "stock" else 365
         series[key.asset_id] = (key, provider, bars, feature_table(bars, ppy))
     roc_by_class: dict[str, list] = {}
@@ -137,7 +144,8 @@ def analyze(
                 for model, gate, role in models_for(resolved, key.asset_class, h):
                     models_used.add(f"{model.model_id}@{model.version}")
                     rec = _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, model, gate,
-                                           role, h, as_of, settings, key.asset_id in positions)
+                                           role, h, as_of, settings, key.asset_id in positions,
+                                           series_info.get(key.asset_id))
                     if insert_forecast(conn, rec):
                         report.created += 1
                     else:
@@ -190,7 +198,7 @@ def _empirical_range(bars, cal, n, band):
 
 
 def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, model, gate, role, h, as_of,
-                     settings, has_position) -> dict:
+                     settings, has_position, series_info=None) -> dict:
     cal = calendar_for(key.asset_class, key.venue)
     base = {
         "run_id": run_id, "asset_id": key.asset_id, "asset_class": key.asset_class, "horizon": h,
@@ -203,12 +211,13 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
     quality = {"freshness": fresh.state, "data_status": fresh.data_status, "sessions_behind": fresh.sessions_behind,
                "missing_recent": [str(d) for d in fresh.missing_recent[-10:]], "calendar": fresh.calendar,
                "calendar_note": fresh.calendar_note, "provider": provider}
+    series_rec = series_provenance(series_info, provider)
     if not bars:
         return {**base, "predicted_direction": "abstain", "probability_status": "not_supported",
                 "research_state": "NO_ACTION", "state_reason": "no observations available",
                 "features_json": {}, "evidence_json": [], "counter_evidence_json": [], "regime_json": {},
                 "data_quality_json": quality, "invalidation_json": [],
-                "provenance_json": {"provider": provider, "synthetic": False}, "is_synthetic": 0}
+                "provenance_json": {"provider": provider, "synthetic": False, **series_rec}, "is_synthetic": 0}
 
     snap = snapshot(bars, table, len(bars) - 1)
     ref = bars[-1]
@@ -267,9 +276,18 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
         "data_quality_json": quality, "invalidation_json": invalidation,
         "provenance_json": {"provider": provider, "synthetic": ref.is_synthetic,
                             "reference_observed_at": utc_iso(ref.observed_at), "model_note": effective.note,
-                            "gate": gate.source, "bars_used": len(bars)},
+                            "gate": gate.source, "bars_used": len(bars), **series_rec},
         "is_synthetic": int(ref.is_synthetic),
     }
+
+
+def series_provenance(info: dict | None, provider: str | None) -> dict:
+    """The derived-series record kept on every forecast: which adjustment basis and version
+    its features were computed from, and which corporate actions were applied."""
+    return {"series": {"adjustment": (info or {}).get("basis"), "version": (info or {}).get("version"),
+                       "applied_actions": list((info or {}).get("applied") or []),
+                       "restarted_at": (info or {}).get("restarted_at")} if info and provider
+            else {"adjustment": None, "version": None, "applied_actions": [], "restarted_at": None}}
 
 
 def _registry_resolver():

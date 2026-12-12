@@ -56,3 +56,7 @@ class FillUnavailable(SimulationError):
 
 class InsufficientFunds(SimulationError):
     pass
+
+
+class DatasetBlocked(MarketIntelligenceError):
+    """No stored series is eligible for validated evaluation (see `mi data manifest`)."""

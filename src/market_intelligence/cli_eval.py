@@ -14,7 +14,8 @@ def cmd_evaluate(ctx) -> int:
     a = ctx.args
     res = run_evaluation(ctx.conn, a.asset_class, a.horizon, ctx.clock.now(),
                          band=ctx.config.analysis.neutral_return_band,
-                         provider_order=ctx.config.providers.enabled, folds=a.folds, embargo=a.embargo)
+                         provider_order=ctx.config.providers.enabled, folds=a.folds, embargo=a.embargo,
+                         validated=a.validated)
     if res.status != "ok":
         print(f"evaluation failed: {res.note}", file=sys.stderr)
         return 2
@@ -64,7 +65,7 @@ def cmd_outcomes(ctx) -> int:
     rep = resolve_due(ctx.conn, ctx.clock.now())
     s = summarise(ctx.conn)
     ctx.emit({"resolved_this_run": rep.to_dict(), "totals": s.to_dict()},
-             f"resolved {rep.resolved}, missing {rep.missing}, expired {rep.expired}, "
+             f"resolved {rep.resolved}, missing {rep.missing}, expired {rep.expired}, void {rep.void}, "
              f"invalidated {rep.invalidated}, abstained {rep.abstained}, still pending {rep.pending}\n"
              f"by status {s.by_status}\nby direction {s.by_direction}")
     return 0
@@ -163,6 +164,8 @@ def register(sub) -> None:
     run.add_argument("--folds", type=int, default=3, help="expanding walk-forward folds (default 3)")
     run.add_argument("--embargo", type=int, default=0,
                      help="extra distinct timestamps between a label becoming known and the next segment")
+    run.add_argument("--validated", action="store_true",
+                     help="use only series eligible for validated evaluation; BLOCKED if none")
     run.set_defaults(fn=cmd_evaluate)
     res = ev.add_parser("results")
     res.add_argument("--run")

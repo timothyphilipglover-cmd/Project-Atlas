@@ -10,6 +10,10 @@ Rules (statuses never overlap; only "resolved" is ever scored):
   later bars: a gap in the data.
 - expired: after grace the source has no bar at or after the endpoint at all (the
   asset was removed, the feed stopped). The forecast closes unscored.
+- void: a corporate action without a known price factor falls inside the forecast window
+  of an unadjusted stock series, so the return cannot be measured. Closed unscored.
+Known split-type factors are applied to the invalidation levels and the return; cash
+dividends are not (price return). Nothing is ever forward-filled.
 A bar that arrives after a forecast was closed does not reopen it. Outcomes are
 inserted once and never updated.
 """
@@ -22,6 +26,8 @@ from datetime import date, datetime, timedelta
 
 from ..calendars import CalendarUnknown, calendar_for
 from ..clock import utc_iso
+from ..data.corporate_actions import effective_actions
+from ..data.store import series_basis
 from ..db.connection import write_transaction
 from ..forecasts.conventions import MISSING_GRACE_SESSIONS, direction_of
 from ..forecasts.store import ForecastView
@@ -34,6 +40,7 @@ class OutcomeReport:
     invalidated: int = 0
     abstained: int = 0
     expired: int = 0
+    void: int = 0
     pending: int = 0
     errors: list = field(default_factory=list)
 
@@ -61,9 +68,7 @@ def resolve_due(conn: sqlite3.Connection, now: datetime, limit: int = 5000) -> O
             cols = ",".join(outcome)
             conn.execute(f"INSERT INTO forecast_outcomes ({cols}) VALUES ({','.join('?' * len(outcome))})",
                          tuple(outcome.values()))
-        getattr(rep, outcome["status"] if outcome["status"] != "resolved" else "resolved")
-        setattr(rep, outcome["status"] if outcome["status"] != "resolved" else "resolved",
-                getattr(rep, outcome["status"] if outcome["status"] != "resolved" else "resolved") + 1)
+        setattr(rep, outcome["status"], getattr(rep, outcome["status"]) + 1)
     return rep
 
 
@@ -82,13 +87,38 @@ def _evaluate(conn, f: ForecastView, now: datetime) -> dict | None:
         "SELECT session_date, close FROM observations WHERE asset_id=? AND provider=? AND session_date > ?"
         " AND session_date <= ? ORDER BY session_date", (f["asset_id"], provider, ref_session.isoformat(),
                                                          endpoint.isoformat())).fetchall()
+    unadjusted = f["asset_class"] == "stock" and series_basis(conn, f["asset_id"], provider) == "none"
+    window = []
+    if unadjusted:
+        window = [a for a in effective_actions(conn, f["asset_id"])
+                  if ref_session < a.ex_date <= endpoint]
+    for a in window:
+        if a.affects_price and not a.factor_known:
+            return {"forecast_id": fid, "status": "void", "evaluated_at": utc_iso(now),
+                    "note": f"{a.action_type} ex {a.ex_date} (record #{a.id}) has no known price factor; "
+                            "the outcome cannot be measured"}
+    factors = [a for a in window if a.affects_price]
+
+    def factor_at(d: date) -> float:
+        out = 1.0
+        for a in factors:
+            if a.ex_date <= d:
+                out *= a.price_factor
+        return out
+
+    notes = ["price-adjusted for " + "; ".join(a.label() for a in factors)] if factors else []
+    notes += [f"cash dividend ex {a.ex_date} not included (price return)"
+              for a in window if a.action_type == "cash_dividend"]
+    adj_note = "; ".join(notes) or None
+
     invalidation = f.json("invalidation_json") or []
     for cond in invalidation:
         kind, level = cond.get("type"), cond.get("level")
         if level is None:
             continue
         for b in bars:
-            if (kind == "close_below" and b["close"] < level) or (kind == "close_above" and b["close"] > level):
+            close = b["close"] / factor_at(date.fromisoformat(b["session_date"]))
+            if (kind == "close_below" and close < level) or (kind == "close_above" and close > level):
                 return {"forecast_id": fid, "status": "invalidated", "evaluated_at": utc_iso(now),
                         "note": f"{kind} {level} on {b['session_date']}"}
     end_bar = next((b for b in bars if b["session_date"] == endpoint.isoformat()), None)
@@ -108,7 +138,7 @@ def _evaluate(conn, f: ForecastView, now: datetime) -> dict | None:
         return {"forecast_id": fid, "status": "expired", "evaluated_at": utc_iso(now),
                 "note": f"no observation from {provider} at or after endpoint session {endpoint} by the end of "
                         f"the {MISSING_GRACE_SESSIONS}-session grace period; closed unscored"}
-    ret = end_bar["close"] / f["reference_price"] - 1
+    ret = end_bar["close"] / (f["reference_price"] * factor_at(endpoint)) - 1
     realized = direction_of(ret, f["neutral_band"])
     predicted = f["predicted_direction"]
     correct = None if "neutral" in (realized, predicted) else int(predicted == realized)
@@ -116,7 +146,8 @@ def _evaluate(conn, f: ForecastView, now: datetime) -> dict | None:
         "forecast_id": fid, "status": "resolved", "endpoint_price": end_bar["close"],
         "realized_return": ret, "realized_direction": realized, "is_correct": correct,
         "evaluated_at": utc_iso(now),
-        "note": None if correct is not None else "neutral prediction or outcome; reported separately",
+        "note": "; ".join(n for n in (None if correct is not None
+                                       else "neutral prediction or outcome; reported separately", adj_note) if n) or None,
     }
 
 
@@ -149,7 +180,7 @@ def summarise(conn, model_role: str = "active") -> OutcomeSummary:
 
 def accuracy_by_segment(conn) -> list[dict]:
     """Directional accuracy of RESOLVED outcomes per (asset class, horizon, model).
-    Missing, expired, invalidated and abstained records are reported by `summarise`."""
+    Missing, expired, void, invalidated and abstained records are reported by `summarise`."""
     from .metrics import Scored, score
 
     rows = conn.execute(

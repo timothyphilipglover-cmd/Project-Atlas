@@ -135,8 +135,10 @@ def test_conflict_with_stored_observation_preserves_original(repo, conn, tmp_pat
     f2 = tmp_path / "b.csv"
     f2.write_text("date,open,high,low,close,volume\n2025-06-27,10,11,9,10.9,100\n")
     report = ingest(conn, ManualCsvProvider(f2, AAPL, "test"), [AAPL], FixedClock(NOW), start=date(2025, 1, 1))
-    assert report.rejected == 1
+    # A late correction is kept as an explicit record; the stored original still wins.
+    assert (report.rejected, report.corrected) == (0, 1)
     assert conn.execute("SELECT close FROM observations").fetchone()[0] == 10.5
+    assert conn.execute("SELECT close FROM observation_corrections").fetchone()[0] == 10.9
 
 
 def test_observations_append_only(repo, conn):

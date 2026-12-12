@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from datetime import date
 from pathlib import Path
 
 from .calendars import calendar_for
+from .data.corporate_actions import all_actions, coverage, effective_actions, import_actions
 from .data.ingest import ingest
 from .data.manual_import import ImportRefused, import_csv, inspect_csv
 from .data.store import assess_freshness, load_series, preferred_provider
@@ -73,7 +75,7 @@ def cmd_import_csv(ctx) -> int:
     _keys(ctx, [key.asset_id])
     try:
         report = import_csv(ctx.conn, Path(a.file), key, a.source, a.permitted, ctx.clock,
-                            exported_on=a.exported_on)
+                            exported_on=a.exported_on, adjustment=a.adjustment)
     except ImportRefused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return exc.code
@@ -82,6 +84,108 @@ def cmd_import_csv(ctx) -> int:
                 f"{d['duplicates']} duplicate, {d['rejected']} rejected (historical, source: {a.source})"
                 + "".join(f"\n  {k}: {v}" for k, v in d["errors"].items()))
     return 0 if report.status in ("ok", "partial") else 11
+
+
+def cmd_import_actions(ctx) -> int:
+    a = ctx.args
+    key = AssetKey.from_id(a.asset)
+    _keys(ctx, [key.asset_id])
+    try:
+        d = import_actions(ctx.conn, Path(a.file), key, a.source, a.permitted, a.covers_from, a.covers_to,
+                           ctx.clock)
+    except ImportRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
+    ctx.emit(d, f"actions import {d['import_id']} for {d['asset_id']} (source: {a.source}): {d['rows']} rows, "
+                f"{d['inserted']} inserted, {d['duplicate']} duplicate, {d['corrected']} corrected; "
+                f"declared coverage {d['covers'][0]} to {d['covers'][1]}")
+    return 0
+
+
+def _action_dict(act, superseded: bool) -> dict:
+    return {"id": act.id, "type": act.action_type, "ex_date": str(act.ex_date), "ratio": act.ratio,
+            "amount": act.amount, "currency": act.currency, "price_factor": act.price_factor,
+            "description": act.description, "source": act.source, "supersedes": act.supersedes,
+            "superseded": superseded, "label": act.label()}
+
+
+def cmd_actions(ctx) -> int:
+    key = AssetKey.from_id(ctx.args.asset_id)
+    effective = effective_actions(ctx.conn, key.asset_id)
+    live = {x.id for x in effective}
+    everything = all_actions(ctx.conn, key.asset_id)
+    windows = [(str(x), str(y)) for x, y in coverage(ctx.conn, key.asset_id)]
+    payload = {"asset_id": key.asset_id,
+               "actions": [_action_dict(x, x.id not in live) for x in everything],
+               "coverage": [{"from": x, "to": y} for x, y in windows]}
+    lines = [f"corporate actions for {key.asset_id}"]
+    for x in everything:
+        mark = "" if x.id in live else "  [superseded]"
+        detail = (f"price factor {x.price_factor:g}" if x.price_factor is not None
+                  else "price factor unknown" if x.affects_price else "no price adjustment")
+        lines.append(f"  {x.label()}: {detail}{mark}"
+                     + (f" - {x.description}" if x.description else "") + f" (source: {x.source})")
+    if not everything:
+        lines.append("  no records")
+    lines.append("declared coverage: " + (", ".join(f"{x} to {y}" for x, y in windows) or "none"))
+    ctx.emit(payload, "\n".join(lines))
+    return 0
+
+
+def cmd_manifest(ctx) -> int:
+    from .data.manifest import build_manifest
+
+    a = ctx.args
+    ids = [k.asset_id for k in _keys(ctx, a.asset)] if a.asset else None
+    m = build_manifest(ctx.conn, ctx.clock.now(), ids)
+    if a.out:
+        Path(a.out).write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
+    s = m["summary"]
+    lines = [f"dataset manifest digest {m['digest']}", f"calendar version {m['calendar_version']}",
+             "summary: " + ", ".join(f"{k} {v}" for k, v in s.items())]
+    for e in m["series"]:
+        c, el = e["coverage"], e["eligibility"]
+        verdict = "eligible" if el["validated_evaluation"] else "blocked: " + "; ".join(el["blockers"])
+        lines.append(f"  {e['asset_id']} [{e['provider']}] {e['data_status']} adjustment={e['adjustment']} "
+                     f"bars={c['bars']} {c['first']}..{c['last']} {verdict}; "
+                     f"point-in-time: {'yes' if e['point_in_time']['suitable'] else 'no'}")
+    for u in m["unavailable"]:
+        lines.append(f"  {u['asset_id']} unavailable: {u['reason']}")
+    lines.append("Synthetic or blocked series cannot support validated evaluation or claims of skill.")
+    if a.out:
+        lines.append(f"manifest written to {a.out}")
+    ctx.emit(m, "\n".join(lines))
+    return 0
+
+
+def _quality_text(q: dict) -> str:
+    g, st, su = q["gaps"], q["stale"], q["suspicious"]
+    first = ", ".join(g["dates"][:5]) + (" ..." if len(g["dates"]) > 5 else "")
+    pca = ", ".join(f"{x['session_date']} (ratio {x['ratio']:g})" for x in su["possible_corporate_action"])
+    corr = ", ".join(f"{c['session_date']} {c['stored_close']:g}->{c['corrected_close']:g}"
+                     for c in q["corrections"])
+    rej = ", ".join(f"{k}: {v}" for k, v in sorted(q["rejections"].items()))
+    return "\n".join([
+        f"{q['asset_id']} [{q['provider']}] {q['data_status']} adjustment={q['adjustment']} "
+        f"bars={q['bars']} {q['first']}..{q['last']}",
+        f"  gaps: {g['count']}" + (f" (first: {first})" if g["count"] else ""),
+        f"  unverified calendar days: {q['unverified_days']}",
+        f"  duplicate rejections: {q['duplicate_rejections']}",
+        f"  corrections: {len(q['corrections'])}" + (f" ({corr})" if corr else ""),
+        f"  stale: {st['behind_sessions']} sessions behind, {len(st['repeated_bars'])} repeated bars",
+        f"  suspicious: {len(su['outlier_return'])} outlier returns, {len(su['zero_volume'])} zero-volume bars, "
+        f"{len(su['possible_corporate_action'])} possible corporate actions"
+        + (f" ({pca})" if pca else ""),
+        "  rejections: " + (rej or "none")])
+
+
+def cmd_quality(ctx) -> int:
+    from .data.quality import quality_report
+
+    ids = [k.asset_id for k in _keys(ctx, ctx.args.asset)] if ctx.args.asset else None
+    rows = quality_report(ctx.conn, ctx.clock.now(), ids)
+    ctx.emit(rows, "\n".join(_quality_text(q) for q in rows) if rows else "no stored series")
+    return 0
 
 
 def cmd_inspect_csv(ctx) -> int:
@@ -207,11 +311,33 @@ def register(sub) -> None:
     imp.add_argument("--source", required=True, help="where the data came from (recorded as provenance)")
     imp.add_argument("--permitted", action="store_true", help="confirm you may store this data")
     imp.add_argument("--exported-on", type=date.fromisoformat, help="YYYY-MM-DD the file was downloaded")
+    imp.add_argument("--adjustment", choices=["none", "split", "split_dividend"],
+                     help="how the file's prices are adjusted (required unless the file has an adjustment column)")
     imp.set_defaults(fn=cmd_import_csv)
     ins = data.add_parser("inspect-csv", help="dry run: check a CSV before importing (stores nothing)")
     ins.add_argument("file")
     ins.add_argument("--asset", required=True)
     ins.set_defaults(fn=cmd_inspect_csv)
+    ia = data.add_parser("import-actions", help="import user-supplied corporate actions for a stock",
+                         description="Coverage is the period the file fully covers: you state it lists every "
+                                     "action in that period. A header-only file states 'no actions'.")
+    ia.add_argument("file")
+    ia.add_argument("--asset", required=True)
+    ia.add_argument("--source", required=True, help="where the records came from (recorded as provenance)")
+    ia.add_argument("--permitted", action="store_true", help="confirm you may store these records")
+    ia.add_argument("--covers-from", required=True, type=date.fromisoformat, help="YYYY-MM-DD")
+    ia.add_argument("--covers-to", required=True, type=date.fromisoformat, help="YYYY-MM-DD")
+    ia.set_defaults(fn=cmd_import_actions)
+    ac = data.add_parser("actions", help="recorded corporate actions and declared coverage for an asset")
+    ac.add_argument("asset_id")
+    ac.set_defaults(fn=cmd_actions)
+    mf = data.add_parser("manifest", help="dataset manifest: provenance, coverage and eligibility per series")
+    mf.add_argument("--asset", action="append", help="asset id (repeatable); default: whole watchlist")
+    mf.add_argument("--out", help="write the full manifest JSON to this file")
+    mf.set_defaults(fn=cmd_manifest)
+    ql = data.add_parser("quality", help="data-quality report per series")
+    ql.add_argument("--asset", action="append", help="asset id (repeatable); default: whole watchlist")
+    ql.set_defaults(fn=cmd_quality)
     st = data.add_parser("status", help="freshness, gaps and errors per asset")
     st.add_argument("--asset", action="append")
     st.set_defaults(fn=cmd_status)

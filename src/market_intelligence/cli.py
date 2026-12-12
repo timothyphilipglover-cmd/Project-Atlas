@@ -22,6 +22,7 @@ from .errors import (
     ApprovalRequired,
     AssetNotFound,
     ConfigError,
+    DatasetBlocked,
     DuplicateAssetError,
     InvalidAssetError,
     MigrationError,
@@ -44,6 +45,7 @@ EXIT = {
     "not_found": 9,
     "storage": 10,
     "provider": 11,
+    "data": 11,
 }
 
 _ERROR_CODES = [
@@ -54,6 +56,7 @@ _ERROR_CODES = [
     (InvalidAssetError, "invalid"),
     (MigrationError, "migration"),
     (AssetNotFound, "not_found"),
+    (DatasetBlocked, "data"),
 ]
 
 log = logging.getLogger("market_intelligence.cli")

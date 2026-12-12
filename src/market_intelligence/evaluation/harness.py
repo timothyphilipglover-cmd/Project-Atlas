@@ -22,7 +22,10 @@ from .. import __version__
 from ..analysis.features import feature_table, snapshot
 from ..calendars import calendar_for, calendar_version
 from ..clock import utc_iso
-from ..data.store import load_series, preferred_provider
+from ..data.corporate_actions import adjusted_segments
+from ..data.manifest import build_manifest
+from ..data.store import preferred_provider
+from ..errors import DatasetBlocked
 from ..forecasts.conventions import direction_of, label
 from ..registry import AssetKey
 from .learned import PlattCalibrator, LogisticRegression, vector
@@ -60,31 +63,38 @@ class EvalResult:
         return dict(self.__dict__)
 
 
-def build_samples(conn, keys, horizon, band, provider_order=("fixture",), min_bars=60) -> list[Sample]:
+def build_samples(conn, keys, horizon, band, provider_order=("fixture",), min_bars=60,
+                  providers: dict | None = None) -> list[Sample]:
+    """Samples from stored bars, one derived segment at a time.
+
+    Unadjusted stock series are split-adjusted with the recorded corporate actions and cut
+    into segments at actions whose price factor is unknown (see `adjusted_segments`);
+    labels never cross a segment boundary, so such an action cannot leak across it."""
     out = []
     for key in keys:
-        provider = preferred_provider(conn, key.asset_id, provider_order)
+        provider = (providers or {}).get(key.asset_id) or preferred_provider(conn, key.asset_id, provider_order)
         if provider is None:
             continue
-        bars = load_series(conn, key.asset_id, provider)
-        if len(bars) < min_bars + horizon:
-            continue
+        segs, _info = adjusted_segments(conn, key, provider)
         cal = calendar_for(key.asset_class, key.venue)
-        table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
-        by_date = {b.session_date: b for b in bars}
-        for i in range(len(bars)):
-            snap = snapshot(bars, table, i)
-            if snap.critical_missing:
+        for bars in segs:
+            if len(bars) < min_bars + horizon:
                 continue
-            lab = label(by_date, cal, bars[i].session_date, horizon, band)
-            if lab is None:
-                continue
-            j = i - horizon
-            trailing = direction_of(bars[i].close / bars[j].close - 1, band) if j >= 0 else "neutral"
-            out.append(Sample((key.asset_id, bars[i].session_date.isoformat()), key.asset_id,
-                              bars[i].session_date.isoformat(), vector(snap.values), lab[0], trailing,
-                              cal.session_close_utc(bars[i].session_date),
-                              cal.session_close_utc(lab[2].session_date)))
+            table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
+            by_date = {b.session_date: b for b in bars}
+            for i in range(len(bars)):
+                snap = snapshot(bars, table, i)
+                if snap.critical_missing:
+                    continue
+                lab = label(by_date, cal, bars[i].session_date, horizon, band)
+                if lab is None:
+                    continue
+                j = i - horizon
+                trailing = direction_of(bars[i].close / bars[j].close - 1, band) if j >= 0 else "neutral"
+                out.append(Sample((key.asset_id, bars[i].session_date.isoformat()), key.asset_id,
+                                  bars[i].session_date.isoformat(), vector(snap.values), lab[0], trailing,
+                                  cal.session_close_utc(bars[i].session_date),
+                                  cal.session_close_utc(lab[2].session_date)))
     # Chronological by the instant the forecast could have been made. Venues close
     # at different instants, so a calendar date is not a usable sort key.
     out.sort(key=lambda s: (s.as_of, s.asset_id))
@@ -111,21 +121,67 @@ def fold_windows(samples: list[Sample], plan: list[Fold]) -> list[dict]:
             for f in plan]
 
 
-def data_version(conn, keys) -> str:
-    rows = conn.execute("SELECT asset_id, count(*), max(session_date) FROM observations GROUP BY asset_id").fetchall()
-    return hashlib.sha256(json.dumps([tuple(r) for r in rows], sort_keys=True).encode()).hexdigest()[:16]
+def data_version(conn, keys, now: datetime, provider_order=("fixture",), providers: dict | None = None) -> str:
+    """The dataset digest of the series an evaluation would use (see data.manifest)."""
+    chosen = {k.asset_id: (providers or {}).get(k.asset_id) or preferred_provider(conn, k.asset_id, provider_order)
+              for k in keys}
+    m = build_manifest(conn, now, [k.asset_id for k in keys],
+                       series=[(a, p) for a, p in chosen.items() if p])
+    return m["digest"]
+
+
+def _any_synthetic(conn, series: list[dict]) -> bool:
+    return any(
+        s["data_status"] == "synthetic" or conn.execute(
+            "SELECT 1 FROM observations WHERE asset_id=? AND provider=? AND is_synthetic=1 LIMIT 1",
+            (s["asset_id"], s["provider"])).fetchone() is not None
+        for s in series)
+
+
+def _run_note(conn, manifest: dict, validated: bool) -> str:
+    series = manifest["series"]
+    synthetic = _any_synthetic(conn, series)
+    if synthetic:
+        note = "fixture/synthetic data; results are not evidence of real predictive skill"
+    elif validated:
+        note = "validated dataset: historical replay of eligible series; not evidence of future performance"
+    else:
+        note = "exploratory: dataset not eligible for validated evaluation; results are not evidence of predictive skill"
+    if not synthetic and not all(s["point_in_time"]["suitable"] for s in series):
+        note += " Not point-in-time: availability is assumed at each bar's close."
+    return note
 
 
 def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: float = 0.0,
                    provider_order=("fixture",), folds: int = 3, embargo: int = 0,
-                   max_assets: int = 50) -> EvalResult:
+                   max_assets: int = 50, validated: bool = False) -> EvalResult:
     keys = [AssetKey.from_id(r[0]) for r in conn.execute(
         "SELECT asset_id FROM assets WHERE status='active' AND asset_class=? ORDER BY asset_id LIMIT ?",
         (asset_class, max_assets))]
-    samples = build_samples(conn, keys, horizon, band, provider_order)
+    chosen = {k.asset_id: preferred_provider(conn, k.asset_id, provider_order) for k in keys}
+    m = build_manifest(conn, now, [k.asset_id for k in keys],
+                       series=[(a, p) for a, p in chosen.items() if p])
+    excluded = []
+    if validated:
+        eligible = []
+        for s in m["series"]:
+            if s["eligibility"]["validated_evaluation"]:
+                eligible.append(s)
+            else:
+                excluded.append({"asset_id": s["asset_id"], "provider": s["provider"],
+                                 "blockers": s["eligibility"]["blockers"]})
+        if not eligible:
+            details = "; ".join(f"{e['asset_id']} ({e['provider']}): {', '.join(e['blockers'])}"
+                                for e in excluded) or "no stored observations for this asset class"
+            raise DatasetBlocked("BLOCKED: no series is eligible for validated evaluation: " + details)
+        keep = {s["asset_id"] for s in eligible}
+        keys = [k for k in keys if k.asset_id in keep]
+        m = build_manifest(conn, now, [k.asset_id for k in keys],
+                           series=[(a, p) for a, p in chosen.items() if p and a in keep])
+    samples = build_samples(conn, keys, horizon, band, provider_order, providers=chosen)
     # Every setting that changes the results is part of the run's identity.
     run_id = "ev_" + hashlib.sha256(f"{asset_class}|{horizon}|{utc_iso(now)}|{len(samples)}|{band}|{folds}|{embargo}"
-                                    f"|{calendar_version()}"
+                                    f"|{calendar_version()}|{m['digest']}|{int(validated)}"
                                     .encode()).hexdigest()[:16]
     criteria = dict(PROMOTION_CRITERIA)
     plan, plan_error = [], None
@@ -135,13 +191,21 @@ def run_evaluation(conn, asset_class: str, horizon: int, now: datetime, band: fl
         plan = plan_folds(samples, folds, embargo)
     except ValueError as exc:
         plan_error = str(exc)
+    dataset = {
+        "digest": m["digest"], "validated": bool(validated),
+        "eligible": bool(m["series"]) and all(s["eligibility"]["validated_evaluation"] for s in m["series"]),
+        "excluded": excluded,
+        "point_in_time": bool(m["series"]) and all(s["point_in_time"]["suitable"] for s in m["series"]),
+        "series": [{"asset_id": s["asset_id"], "provider": s["provider"], "data_status": s["data_status"],
+                    "adjustment": s["adjustment"], "content_digest": s["content_digest"],
+                    "blockers": s["eligibility"]["blockers"]} for s in m["series"]],
+    }
     manifest = {
         "code_version": __version__, "asset_class": asset_class, "horizon": horizon, "band": band,
         "assets": [k.asset_id for k in keys], "samples": len(samples),
-        "data_version": data_version(conn, keys), "seed": 0, "folds": folds,
+        "data_version": m["digest"], "dataset": dataset, "seed": 0, "folds": folds,
         "fold_windows": fold_windows(samples, plan), "purge": PURGE_RULE, "embargo": embargo,
-        "created_at": utc_iso(now),
-        "note": "fixture/synthetic data; results are not evidence of real predictive skill",
+        "created_at": utc_iso(now), "note": _run_note(conn, m, validated),
     }
     conn.execute(
         "INSERT INTO evaluation_runs (run_id, created_at, kind, manifest_json, criteria_json, model_id,"

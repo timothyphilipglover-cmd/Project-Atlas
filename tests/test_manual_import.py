@@ -49,22 +49,22 @@ def test_a_second_source_for_the_same_series_is_refused(repo, conn, tmp_path):
     add(repo, AAPL)
     first = fixture_csv(tmp_path, AAPL, "a.csv", date(2025, 3, 3), date(2025, 3, 31))
     later = fixture_csv(tmp_path, AAPL, "b.csv", date(2025, 4, 1), date(2025, 4, 30))
-    rep = import_csv(conn, first, AAPL, "stooq download", True, FixedClock(NOW))
+    rep = import_csv(conn, first, AAPL, "stooq download", True, FixedClock(NOW), adjustment="none")
     assert rep.status == "ok" and rep.inserted > 0
     before = counts(conn)
     with pytest.raises(ImportRefused, match="already has manual data from 'stooq download'"):
-        import_csv(conn, later, AAPL, "my broker export", True, FixedClock(NOW))
+        import_csv(conn, later, AAPL, "my broker export", True, FixedClock(NOW), adjustment="none")
     assert counts(conn) == before
-    again = import_csv(conn, first, AAPL, "stooq download", True, FixedClock(NOW))
+    again = import_csv(conn, first, AAPL, "stooq download", True, FixedClock(NOW), adjustment="none")
     assert (again.inserted, again.duplicates) == (0, rep.inserted)  # idempotent
-    more = import_csv(conn, later, AAPL, "stooq download", True, FixedClock(NOW))
+    more = import_csv(conn, later, AAPL, "stooq download", True, FixedClock(NOW), adjustment="none")
     assert more.inserted > 0  # same source extends the series
 
 
 def test_import_records_file_provenance(repo, conn, tmp_path):
     add(repo, AAPL)
     f = fixture_csv(tmp_path, AAPL, "aapl.csv", date(2025, 3, 3), date(2025, 3, 14))
-    rep = import_csv(conn, f, AAPL, "stooq download", True, FixedClock(NOW), exported_on=date(2025, 6, 30))
+    rep = import_csv(conn, f, AAPL, "stooq download", True, FixedClock(NOW), exported_on=date(2025, 6, 30), adjustment="none")
     prov = json.loads(conn.execute("SELECT provenance FROM ingest_runs WHERE id=?", (rep.run_id,)).fetchone()[0])
     assert prov["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
     assert prov["bytes"] == f.stat().st_size and prov["file"] == "aapl.csv"
@@ -79,9 +79,9 @@ def test_unconfirmed_and_restricted_sources_are_refused(repo, conn, tmp_path):
     with pytest.raises(ImportRefused, match="permission"):
         import_csv(conn, f, AAPL, "stooq download", False, FixedClock(NOW))
     with pytest.raises(ImportRefused, match="Legend"):
-        import_csv(conn, f, AAPL, "Legend leaderboard export", True, FixedClock(NOW))
+        import_csv(conn, f, AAPL, "Legend leaderboard export", True, FixedClock(NOW), adjustment="none")
     with pytest.raises(ImportRefused, match="Coinbase"):
-        import_csv(conn, f, AAPL, "coinbase candles", True, FixedClock(NOW))
+        import_csv(conn, f, AAPL, "coinbase candles", True, FixedClock(NOW), adjustment="none")
     assert counts(conn) == (0, 0, 0)
 
 
@@ -118,7 +118,7 @@ def test_crypto_rows_are_dated_by_the_utc_day_the_candle_starts(repo, conn, tmp_
     add(repo, BTC)
     f = tmp_path / "btc.csv"
     f.write_text(HEADER + "2025-03-01,100,110,90,105,7\n")
-    import_csv(conn, f, BTC, "own records", True, FixedClock(NOW))
+    import_csv(conn, f, BTC, "own records", True, FixedClock(NOW), adjustment="none")
     obs = conn.execute("SELECT session_date, period_start, observed_at FROM observations").fetchone()
     assert tuple(obs) == ("2025-03-01", "2025-03-01T00:00:00+00:00", "2025-03-02T00:00:00+00:00")
 
@@ -127,19 +127,19 @@ def test_malformed_files_are_rejected_without_partial_garbage(repo, conn, tmp_pa
     add(repo, AAPL)
     no_volume = tmp_path / "nv.csv"
     no_volume.write_text("date,open,high,low,close\n2025-03-03,1,2,0.5,1.5\n")
-    rep = import_csv(conn, no_volume, AAPL, "own records", True, FixedClock(NOW))
+    rep = import_csv(conn, no_volume, AAPL, "own records", True, FixedClock(NOW), adjustment="none")
     assert rep.status == "failed" and "CSV must have columns" in rep.errors[AAPL.asset_id]
     mixed = tmp_path / "mixed.csv"
     mixed.write_text(HEADER + "2025-03-03,10,11,9,10.5,100\n2025-03-04,10,11,9,abc,100\n"
                      "2025-03-05,10,11,9,10.2,100\n")
-    rep = import_csv(conn, mixed, AAPL, "own records", True, FixedClock(NOW))
+    rep = import_csv(conn, mixed, AAPL, "own records", True, FixedClock(NOW), adjustment="none")
     assert (rep.inserted, rep.rejected) == (2, 1)
     reason = conn.execute("SELECT reason FROM ingest_rejections").fetchone()[0]
     assert "not numeric" in reason
     import market_intelligence.providers.manual_csv as mc
 
     monkeypatch.setattr(mc, "MAX_ROWS", 2)
-    rep = import_csv(conn, mixed, AAPL, "own records", True, FixedClock(NOW))
+    rep = import_csv(conn, mixed, AAPL, "own records", True, FixedClock(NOW), adjustment="none")
     assert rep.status == "failed" and "exceeds 2 rows" in rep.errors[AAPL.asset_id]
 
 
@@ -147,7 +147,7 @@ def test_spreadsheet_utf8_bom_header_is_accepted(repo, conn, tmp_path):
     add(repo, AAPL)
     f = tmp_path / "bom.csv"
     f.write_bytes(b"\xef\xbb\xbf" + (HEADER + "2025-03-03,10,11,9,10.5,100\n").encode())
-    rep = import_csv(conn, f, AAPL, "own records", True, FixedClock(NOW))
+    rep = import_csv(conn, f, AAPL, "own records", True, FixedClock(NOW), adjustment="none")
     assert (rep.status, rep.inserted) == ("ok", 1)
 
 
@@ -188,7 +188,7 @@ def test_cli_inspect_then_import_then_analyse_offline(tmp_path, capsys):
     assert main(base + ["data", "import-csv", str(f), "--asset", AAPL.asset_id, "--source", "legend scrape",
                         "--permitted"]) == 7
     assert main(base + ["data", "import-csv", str(f), "--asset", AAPL.asset_id, "--source", "own records",
-                        "--permitted", "--exported-on", "2025-06-30"]) == 0
+                        "--permitted", "--exported-on", "2025-06-30", "--adjustment", "none"]) == 0
     assert main(base + ["analyze"]) == 0
     from market_intelligence.db import connect
     from market_intelligence.paths import db_path

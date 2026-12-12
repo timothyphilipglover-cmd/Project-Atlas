@@ -43,11 +43,16 @@ bin/mi data ingest [--faults]          # fetch/validate/store; rejected rows are
 bin/mi data status                     # current / stale / incomplete / unavailable per asset
 bin/mi calendars                       # exchange calendar coverage, sources, unverified venues
 bin/mi data inspect-csv FILE --asset ID   # dry run: rows, rejects, gaps; stores nothing
-bin/mi data import-csv FILE --asset ID --source LABEL --permitted [--exported-on DATE]
+bin/mi data import-csv FILE --asset ID --source LABEL --permitted --adjustment none|split|split_dividend [--exported-on DATE]
+bin/mi data import-actions FILE --asset ID --source LABEL --permitted --covers-from D --covers-to D   # stocks only
+bin/mi data actions ASSET_ID           # recorded corporate actions, superseded records, declared coverage
+bin/mi data manifest [--asset ID] [--out FILE]   # provenance, coverage, digest, eligibility per series
+bin/mi data quality [--asset ID]       # gaps, stale bars, corrections, suspicious jumps, rejections
 bin/mi analyze                         # screening + forecasts, stored as-of
 bin/mi forecast list --asset stock:XNAS:AAPL:USD
 bin/mi outcomes                        # score due forecasts on their exact endpoint
 bin/mi evaluate run --class stock --horizon 1   # purged walk-forward vs baselines
+#   add --validated to use only manifest-eligible series (exit 11 if none)
 bin/mi models list                     # candidates, promotions, rollbacks (manual only)
 bin/mi models promote MODEL VERSION    # dry run: criteria checked against the STORED evaluation run
 #   add --approve --approved-by NAME [--gate-min-probability P --gate-min-groups N] to promote
@@ -110,7 +115,9 @@ macOS 27.2.1). On that machine a full 50-asset tick took ~0.5 s of CPU and peak 
   downloaded yourself and may store. `--permitted` is required. Legend or Coinbase source
   labels are refused, and so is a second source for an asset that already has manual data.
   Each run records file name, sha256, size, row range, source and export date. Imported
-  bars are `historical`, never live. Run `data inspect-csv` first.
+  bars are `historical`, never live. Run `data inspect-csv` first. `--adjustment` is required
+  unless the file has an adjustment column. See `docs/datasets.md` for the dataset manifest,
+  corporate actions, eligibility for validated evaluation and the quality report.
 - OpenBB / GS Quant / TradingAgents — reviewed, all deferred with reasons in
   `docs/integrations/oss-evaluation.md`.
 - Ollama — optional, off by default, loopback only, bounded queue, budget and timeout.

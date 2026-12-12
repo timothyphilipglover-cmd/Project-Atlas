@@ -236,7 +236,7 @@ class Dashboard:
                         R.esc(R.fmt_num(rep.calibration_error, 4)),
                         "SPARSE" if rep.sparse else "ok"])
         by_status = summarise(conn).by_status
-        statuses = ("resolved", "missing", "expired", "invalidated", "abstained")
+        statuses = ("resolved", "missing", "expired", "void", "invalidated", "abstained")
         evals = recent_runs(conn, 20)
         body = ('<h1>Accuracy</h1><p class="k">Directional accuracy of resolved forecasts. Neutral outcomes are '
                 'excluded and reported separately; sparse segments must not be interpreted.</p>'
@@ -247,7 +247,8 @@ class Dashboard:
                           [[R.esc(st), R.esc(by_status.get(st, 0)), "yes" if st == "resolved" else "no"]
                            for st in statuses])
                 + '<p class="k">missing = the endpoint bar is absent although later data exists; expired = no '
-                  'data arrived at or after the endpoint within the grace period.</p>'
+                  'data arrived at or after the endpoint within the grace period; void = a corporate action with no '
+                  'known price factor falls inside the forecast window. Only resolved outcomes are scored.</p>'
                 + "<h2>Evaluation runs (walk-forward, purged)</h2>"
                 + R.table(["Run", "When", "Class", "H", "Samples", "Status"],
                           [[R.esc(e["run_id"]), R.when(e["created_at"]), R.esc(e["asset_class"]), R.esc(e["horizon"]),

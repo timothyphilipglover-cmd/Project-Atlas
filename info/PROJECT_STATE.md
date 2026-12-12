@@ -824,3 +824,80 @@ no schema changes, no data-directory checks against the real store.
 **Known limits.** No network provider is enabled, so external-failure behaviour is exercised
 only through fixtures and unit tests. `db verify` was not run (it expects a file argument;
 covered by tests). Nothing was pushed; no remote is configured.
+
+## Dataset manifest, corporate actions and data quality (2026-12-12, uncommitted)
+
+Built test-first. The lead wrote the tests, migration 0012, the ingest changes and
+`data/corporate_actions.py`. Three parallel subagents (Sonnet) built the manifest, quality
+report and harness gate; outcome scoring and the forecast engine; and the CLI, docs and
+README. The lead reviewed and integrated their work.
+
+**Behaviour changes.**
+- `data import-csv` needs `--adjustment none|split|split_dividend` unless the file has an
+  `adjustment` column. Before, unlabelled files were silently treated as unadjusted.
+- Each series has one adjustment basis. Rows on a different basis are rejected on every
+  ingest path, and a CSV import declaring a different basis is refused.
+- A re-delivery that disagrees with a stored bar is now an explicit row in
+  `observation_corrections` (counted as `corrected`, not `rejected`). The stored original
+  still wins and is never overwritten.
+- An interrupted ingest leaves no partial batch, marks its run `failed`, and counts only
+  batches that committed.
+- New outcome status `void`: a corporate action with no known price factor inside the
+  forecast window. It is reported separately and never scored.
+
+**Migration 0012** (`0012_dataset_integrity.sql`):
+- adds `ingest_runs.rows_corrected`;
+- adds `observation_corrections`, `action_imports` and `corporate_actions`, all append-only;
+- rebuilds `forecast_outcomes` to allow `void` (same pattern as 0010).
+
+Rehearsal on a `.backup` copy of the real DB:
+- 0009–0012 applied; observations 9,834, forecasts 55 and active assets 11 were unchanged;
+- both outcome triggers were recreated; `integrity_check` ok; `foreign_key_check` empty.
+- The real DB has 0 outcomes, so copying existing outcome rows was not exercised on real data.
+- The real DB is still at 0008 and untouched.
+
+**New modules and commands.**
+- `data/corporate_actions.py`: user-supplied actions with a declared coverage window.
+  - Split-type factors are applied in derived series only, never to stored bars, and only
+    for ex-dates on or before the last bar used.
+  - An unknown factor restarts the derived series.
+- `data/manifest.py`:
+  - per-series provenance, coverage, timestamps, adjustment basis, source sha256, calendar
+    versions, corrections, action coverage, point-in-time label, eligibility blockers;
+  - a content digest that excludes ingestion times and ids.
+- `data/quality.py`: gaps, unverified days, duplicate rejections, corrections, stale and
+  repeated bars, outliers, zero volume, possible unrecorded corporate actions, rejections.
+- Evaluation:
+  - runs record the manifest digest as `data_version`, plus a `dataset` block;
+  - `evaluate run --validated` uses only eligible series and exits 11 (BLOCKED) if none;
+  - the run note now reflects the data actually used.
+- CLI: `data import-actions`, `data actions`, `data manifest [--out]`, `data quality`.
+- `docs/datasets.md` documents all of this, including crypto venue and quote handling and
+  how to supply authorised data.
+
+**Evidence.**
+- Full suite: 382 passed in 20.20s (347 before; 35 new). By file:
+  - `tests/test_datasets.py`: 23 tests;
+  - `tests/test_corporate_actions_engine.py`: 12 tests, which fail by name with the change
+    reverted (negative control run by the subagent);
+  - `tests/test_data.py`, `tests/test_manual_import.py`: updated for the declaration and
+    correction semantics.
+- Reproducibility: the same CSV imported into two separate databases at different times
+  gives the same digest; one changed price changes it. Re-importing a file is idempotent.
+- Manifest on the copy of the real data: 11 series, all synthetic, all blocked ("synthetic
+  fixture data: not market prices"), none point-in-time. Digest `d2cda141…`.
+- Quality report on the same copy: fixture gaps listed (e.g. BTC/USDT 10), no corrections,
+  no possible corporate actions.
+- Correction to the clean-up report: `inspect-csv` does list rows it would reject (checked:
+  "1 would be rejected … inconsistent OHLC").
+
+**Limits and open decisions.**
+- No eligible real data exists, so a validated evaluation is BLOCKED today. Nothing here
+  shows market skill.
+- Corrections are recorded, not applied; there is no derived "corrected" series yet.
+- An outcome resolved before an action is recorded is not revisited (outcomes are immutable).
+- Crypto forks, airdrops and redenominations are not modelled.
+- Point-in-time suitability needs bars stored within 36h of their close, so manual
+  backfills never qualify.
+- Model promotion is not yet gated on dataset eligibility; left for the evaluation-harness
+  milestone, which owns promotion policy.

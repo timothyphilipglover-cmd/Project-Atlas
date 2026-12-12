@@ -15,6 +15,7 @@ from ..db.connection import write_transaction
 from ..providers.base import ProviderError, ProviderUnavailable, TransientProviderError
 from ..providers.reliability import RateLimiter, with_retries
 from ..registry import AssetKey
+from .store import series_basis
 from .validation import Bar, validate_rows
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ class IngestReport:
     inserted: int = 0
     duplicates: int = 0
     rejected: int = 0
+    corrected: int = 0
     errors: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -58,7 +60,23 @@ def ingest(
          json.dumps({**(provenance or {}), "calendar_version": calendar_version()})),
     ).lastrowid
     report = IngestReport(run_id, info.name, assets=len(keys))
+    try:
+        return _ingest_all(conn, provider, info, keys, report, now, start, end, attempts, base_delay, sleep)
+    except BaseException as exc:
+        # Each asset's rows commit in one transaction, so an interruption leaves no partial
+        # batch; the run row must not stay 'running' forever either. Counts cover only
+        # batches that committed.
+        report.status = "failed"
+        report.errors["*"] = f"interrupted: {type(exc).__name__}: {exc}"[:500]
+        try:
+            _finish(conn, report, now)
+        except Exception:  # pragma: no cover - the original error matters more
+            log.exception("could not record interrupted ingest run %s", run_id)
+        raise
 
+
+def _ingest_all(conn, provider, info, keys, report, now, start, end, attempts, base_delay, sleep):
+    run_id = report.run_id
     if info.state != "active":
         report.status = "failed"
         report.errors["*"] = info.note
@@ -114,22 +132,23 @@ def ingest(
             (key.asset_id, info.name, fetch_start.isoformat()),
         ).fetchone()
         result = validate_rows(key, rows, info, cal, now, prev[0] if prev else None)
-        report.duplicates += result.batch_duplicates
+        # One adjustment basis per series: adjusted and unadjusted prices are never mixed.
+        basis = series_basis(conn, key.asset_id, info.name)
+        n = {"inserted": 0, "duplicate": result.batch_duplicates, "rejected": 0, "corrected": 0}
         with write_transaction(conn):
             for session, reason, raw in result.rejections:
                 _reject(conn, run_id, key, info.name, session, reason, raw, now)
-                report.rejected += 1
+                n["rejected"] += 1
             for bar in result.bars:
-                outcome = _store(conn, bar, run_id, now)
-                if outcome == "inserted":
-                    report.inserted += 1
-                elif outcome == "duplicate":
-                    report.duplicates += 1
-                else:
+                basis = basis or bar.adjustment
+                if bar.adjustment != basis:
                     _reject(conn, run_id, key, info.name, bar.session_date.isoformat(),
-                            "conflicts with stored observation (original preserved)",
-                            {"close": bar.close, "raw_hash": bar.raw_hash}, now)
-                    report.rejected += 1
+                            f"adjustment {bar.adjustment!r} differs from the series basis {basis!r}: "
+                            "adjusted and unadjusted prices are never mixed in one series",
+                            {"close": bar.close, "adjustment": bar.adjustment}, now)
+                    n["rejected"] += 1
+                    continue
+                n[_store(conn, bar, run_id, now)] += 1
             last = conn.execute(
                 "SELECT max(session_date) FROM observations WHERE asset_id=? AND provider=?",
                 (key.asset_id, info.name),
@@ -141,6 +160,11 @@ def ingest(
                     " DO UPDATE SET last_session_date=excluded.last_session_date, updated_at=excluded.updated_at",
                     (key.asset_id, info.name, last, utc_iso(now)),
                 )
+        # Counted only after the commit, so an interrupted batch is never reported as stored.
+        report.inserted += n["inserted"]
+        report.duplicates += n["duplicate"]
+        report.rejected += n["rejected"]
+        report.corrected += n["corrected"]
         any_success = True
 
     if any_success:
@@ -155,12 +179,24 @@ def ingest(
 
 
 def _store(conn, bar: Bar, run_id: int, now) -> str:
+    """'inserted', 'duplicate' (identical re-delivery) or 'corrected': a re-delivery that
+    disagrees with the stored bar is kept as an explicit correction record. The stored
+    original is never overwritten, so earlier results stay reproducible."""
     existing = conn.execute(
-        "SELECT raw_hash FROM observations WHERE asset_id=? AND provider=? AND interval='1d' AND session_date=?",
+        "SELECT id, raw_hash FROM observations WHERE asset_id=? AND provider=? AND interval='1d' AND session_date=?",
         (bar.asset_id, bar.provider, bar.session_date.isoformat()),
     ).fetchone()
     if existing:
-        return "duplicate" if existing[0] == bar.raw_hash else "conflict"
+        if existing[1] == bar.raw_hash:
+            return "duplicate"
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO observation_corrections (observation_id, asset_id, provider, session_date,"
+            " open, high, low, close, volume, adjustment, raw_hash, ingest_run_id, recorded_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (existing[0], bar.asset_id, bar.provider, bar.session_date.isoformat(), bar.open, bar.high,
+             bar.low, bar.close, bar.volume, bar.adjustment, bar.raw_hash, run_id, utc_iso(now)),
+        )
+        return "corrected" if cur.rowcount else "duplicate"
     conn.execute(
         "INSERT INTO observations (asset_id, provider, interval, session_date, period_start, observed_at,"
         " open, high, low, close, volume, currency, units, adjustment, data_status, is_synthetic,"
@@ -202,7 +238,8 @@ def _provider_failed(conn, info, now, error):
 def _finish(conn, report: IngestReport, now):
     conn.execute(
         "UPDATE ingest_runs SET finished_at=?, status=?, rows_received=?, rows_inserted=?, rows_duplicate=?,"
-        " rows_rejected=?, error=? WHERE id=?",
+        " rows_rejected=?, rows_corrected=?, error=? WHERE id=?",
         (utc_iso(now), report.status, report.received, report.inserted, report.duplicates,
-         report.rejected, json.dumps(report.errors)[:2000] if report.errors else None, report.run_id),
+         report.rejected, report.corrected, json.dumps(report.errors)[:2000] if report.errors else None,
+         report.run_id),
     )

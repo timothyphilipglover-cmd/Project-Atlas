@@ -22,13 +22,17 @@ MAX_ROWS = 20_000
 class ManualCsvProvider:
     name = "manual"
 
-    def __init__(self, path: Path, key: AssetKey, source_label: str, content: str | None = None):
+    def __init__(self, path: Path, key: AssetKey, source_label: str, content: str | None = None,
+                 adjustment: str = "none"):
         self.path = Path(path)
         self.key = key
         self.source_label = source_label
         # When given, `content` is the already-read file text (so the provenance hash
         # and the parsed rows come from the same bytes); otherwise the file is read here.
         self.content = content
+        # Basis for rows without an `adjustment` column value. `import_csv` always passes
+        # the user's declaration; the default only serves direct provider use in tests.
+        self.adjustment = adjustment
 
     def info(self) -> ProviderInfo:
         return ProviderInfo("manual", "active", "historical", False,
@@ -62,7 +66,7 @@ class ManualCsvProvider:
                     "session_date": d, "open": row.get("open"), "high": row.get("high"),
                     "low": row.get("low"), "close": row.get("close"),
                     "volume": row.get("volume"), "currency": key.quote_currency,
-                    "adjustment": row.get("adjustment") or "none",
+                    "adjustment": row.get("adjustment") or self.adjustment,
                 })
         return rows
 

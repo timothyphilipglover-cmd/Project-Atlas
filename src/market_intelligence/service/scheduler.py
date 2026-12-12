@@ -152,7 +152,8 @@ class Service:
 
     def _job_outcomes(self, now) -> str:
         rep = resolve_due(self.conn, now)
-        return f"{rep.resolved} resolved, {rep.missing} missing, {rep.invalidated} invalidated"
+        return (f"{rep.resolved} resolved, {rep.missing} missing, {rep.invalidated} invalidated, "
+                f"{rep.expired} expired, {rep.void} void")
 
     def _job_analysis(self, now) -> str:
         keys = self._watchlist("analysis")
