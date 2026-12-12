@@ -104,7 +104,9 @@ def test_tick_runs_jobs_and_persists_state(seeded):
     svc = service(seeded, clock)
     out = svc.run_once()
     assert out["status"] == "ok"
-    assert set(out["actions"]) == {"ingest", "outcomes", "analysis", "alerts"}
+    assert set(out["actions"]) == {"ingest", "outcomes", "analysis", "alerts", "discovery"}
+    # No confirmed personal allocation yet: discovery waits (and stays offline).
+    assert out["actions"]["discovery"] == "skipped: personal allocation not confirmed yet"
     state = {r[0]: r[1] for r in seeded.execute("SELECT key, value FROM service_state")}
     assert state["last_ingest"] and state["last_analysis"]
     run = seeded.execute("SELECT status, actions_json FROM service_runs").fetchone()

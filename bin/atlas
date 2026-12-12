@@ -1,0 +1,4 @@
+#!/bin/sh
+# Project Atlas command line (same program as bin/mi), run from a checkout without installing.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec "$ROOT/.venv/bin/python" -m market_intelligence "$@"

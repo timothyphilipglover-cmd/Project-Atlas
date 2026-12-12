@@ -30,7 +30,7 @@ from ..db.connection import write_transaction
 from ..providers.hyperliquid import Market
 from ..registry import AssetKey, AssetRepository, AssetSpec
 from .identities import identity_for
-from .owner_list import OWNER_LIST, PERSONAL_TARGET
+from .owner_list import AMBIGUOUS, OWNER_LIST, PERSONAL_TARGET
 
 DECISION_STATUSES = ("ambiguous", "unresolved", "unsupported")
 LISTED_TYPES = ("equity_perp", "etf_perp", "other_perp")
@@ -216,15 +216,22 @@ def report(conn: sqlite3.Connection) -> dict:
         "SELECT asset_id FROM assets WHERE status='active' AND watch_group='personal'")}
     distinct = len(instruments)
     questions = []
-    if items and len(items) != PERSONAL_TARGET:
-        questions.append(f"The supplied list has {len(items)} entries, not {PERSONAL_TARGET}.")
+    listed = [r for r in items if r["status"] != "removed"]
+    if items and len(listed) != PERSONAL_TARGET:
+        questions.append(f"The list has {len(listed)} entries, not {PERSONAL_TARGET}"
+                         + (" (as supplied)." if len(listed) == len(items) else " after your removals."))
     for r in items:
-        if r["status"] == "alias":
+        if r["status"] == "alias" and not r["confirmed_at"]:
             questions.append(f"{r['entry']} resolves to the same instrument as {r['alias_of']} "
                              f"({r['asset_id']}); it is counted once. Confirm, or name a different instrument.")
+        elif r["entry"] in AMBIGUOUS and r["status"] == "resolved" and not r["note"].startswith("owner chose"):
+            questions.append(f"{r['entry']}: {AMBIGUOUS[r['entry']]}")
     for r in pending:
         sugg = ", ".join(c.get("coin") or c.get("asset_id") or "" for c in r["candidates"] if c.get("coin"))
-        questions.append(f"{r['entry']}: {r['status']} — {r['note']}" + (f" Suggestions: {sugg}." if sugg else ""))
+        text = f"{r['entry']}: {r['status']} — {r['note']}"
+        if sugg and "similar live tickers" not in r["note"]:
+            text += f" Suggestions: {sugg}."
+        questions.append(text)
     if items and distinct + len(pending) != PERSONAL_TARGET:
         questions.append(f"Resolved entries give {distinct} distinct instruments and {len(pending)} need a decision; "
                          f"the personal group is meant to hold exactly {PERSONAL_TARGET}.")

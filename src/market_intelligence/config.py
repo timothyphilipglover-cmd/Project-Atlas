@@ -113,6 +113,7 @@ class ServiceSection:
     analysis_interval_minutes: int = 60
     outcomes_interval_minutes: int = 30
     alerts_interval_minutes: int = 15
+    discovery_interval_minutes: int = 1440  # Atlas selection, once a day
     tick_seconds: int = 300
     assets_per_tick: int = 10
     reduce_on_battery: bool = True
@@ -339,6 +340,8 @@ def _validate(cfg: Config) -> None:
                   "alerts_interval_minutes"):
         if not 1 <= getattr(sv, field) <= 1440:
             raise ConfigError(f"service.{field}", "must be between 1 and 1440 minutes")
+    if not 360 <= sv.discovery_interval_minutes <= 10080:
+        raise ConfigError("service.discovery_interval_minutes", "must be between 360 and 10080 minutes")
     if not 10 <= sv.tick_seconds <= 3600:
         raise ConfigError("service.tick_seconds", "must be between 10 and 3600")
     if not 1 <= sv.assets_per_tick <= 50:

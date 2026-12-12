@@ -14,3 +14,11 @@ OWNER_LIST = (
 )
 
 PERSONAL_TARGET = 40
+
+# Entries whose ticker means different instruments in different markets. The resolver's
+# choice stands as a proposal, but the owner is asked to confirm the intended one.
+AMBIGUOUS = {
+    "ZETA": ("Hyperliquid's ZETA is a crypto perpetual; CoinGecko's ZETA ticker is ZetaChain (checked "
+             "2026-12-12). ZETA is also the NYSE ticker of Zeta Global Holdings, which neither Hyperliquid "
+             "nor trade.xyz lists. Confirm the crypto market is the one you mean."),
+}

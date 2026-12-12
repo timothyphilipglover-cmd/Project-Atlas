@@ -114,7 +114,7 @@ def cmd_alerts_evaluate(ctx) -> int:
     out = evaluate(ctx.conn, AlertConfig(c.enabled, c.cooldown_minutes, c.quiet_start, c.quiet_end,
                                          c.notify_hold), MacNotifier(), ctx.clock.now())
     ctx.emit(out, ", ".join(f"{k}={v}" for k, v in out.items())
-             + ("" if c.enabled else "\n(alert delivery is disabled in config)"))
+             + ("\n(alerts are off: `alerts on` or Settings to enable)" if out.get("disabled") else ""))
     return 0
 
 
@@ -158,3 +158,6 @@ def register(sub) -> None:
     ls = al.add_parser("list")
     ls.add_argument("--limit", type=int, default=30)
     ls.set_defaults(fn=cmd_alerts_list)
+    from .cli_atlas import register_alert_extras
+
+    register_alert_extras(al)

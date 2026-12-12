@@ -132,8 +132,13 @@ def _forecast_history(conn, asset_id: str) -> tuple[float | None, int]:
     return (row[1] if n >= MIN_RESOLVED_FORECASTS else None), n
 
 
+# Hyperliquid allows 1200 request weight per minute per IP; a 400-day candle request
+# weighs about 27. Spacing history requests 2 s apart keeps a full run near 800/min.
+HISTORY_SPACING_S = 2.0
+
+
 def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: SelectionParams | None = None,
-                  history_fetcher=None) -> dict:
+                  history_fetcher=None, sleep=None) -> dict:
     """Discover and rank candidates, decide the group with turnover control, store the run
     as a proposal. Returns the run summary (decisions with reasons)."""
     params = params or SelectionParams()
@@ -183,7 +188,19 @@ def run_selection(conn: sqlite3.Connection, provider, now: datetime, params: Sel
         if c.asset_id not in stage3_ids:
             c.eligible, c.reason = False, f"outside the {params.max_candidates} most liquid eligible markets"
 
-    fetch = history_fetcher or (lambda key, start, end: provider.history(key, start, end))
+    if history_fetcher is None:
+        import time as _time
+
+        pause = sleep or _time.sleep
+        calls = [0]
+
+        def fetch(key, start, end):
+            if calls[0]:
+                pause(HISTORY_SPACING_S)
+            calls[0] += 1
+            return provider.history(key, start, end)
+    else:
+        fetch = history_fetcher
     end = (now - timedelta(days=1)).date()
     start = end - timedelta(days=400)
     for aid in sorted(stage3_ids):

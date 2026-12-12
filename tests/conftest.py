@@ -22,6 +22,23 @@ def isolated_data_dir(tmp_path, monkeypatch):
     return data_dir
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Tests are offline: any provider HTTP request fails loudly instead of reaching out."""
+    import urllib.request
+    from urllib.parse import urlparse
+
+    real = urllib.request.urlopen
+
+    def guarded(req, *a, **k):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if urlparse(url).hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise AssertionError(f"network access attempted during tests: {url}")
+        return real(req, *a, **k)
+
+    monkeypatch.setattr(urllib.request, "urlopen", guarded)
+
+
 @pytest.fixture
 def db_path(tmp_path):
     return tmp_path / "test.db"

@@ -25,7 +25,7 @@ from ..registry import AssetKey
 from . import health
 
 log = logging.getLogger(__name__)
-JOBS = ("ingest", "outcomes", "analysis", "alerts")
+JOBS = ("ingest", "outcomes", "analysis", "alerts", "discovery")
 MAX_BACKOFF_MIN = 120
 
 
@@ -90,13 +90,14 @@ class Service:
         reduce, why = self.reduce_check(self.config.service)
         sv = self.config.service
         intervals = {"ingest": sv.ingest_interval_minutes, "outcomes": sv.outcomes_interval_minutes,
-                     "analysis": sv.analysis_interval_minutes, "alerts": sv.alerts_interval_minutes}
+                     "analysis": sv.analysis_interval_minutes, "alerts": sv.alerts_interval_minutes,
+                     "discovery": sv.discovery_interval_minutes}
         self._set("last_tick", utc_iso(now))
         try:
             for job in JOBS:
                 if not self._due(job, intervals[job]):
                     continue
-                if reduce and job == "analysis":
+                if reduce and job in ("analysis", "discovery"):
                     actions[job] = f"skipped: reduced workload ({why})"
                     continue
                 self._set(f"attempt_{job}", utc_iso(now))
@@ -190,6 +191,31 @@ class Service:
         out = evaluate_alerts(self.conn, AlertConfig(cfg.enabled, cfg.cooldown_minutes, cfg.quiet_start,
                                                      cfg.quiet_end, cfg.notify_hold), self.notifier, now)
         return ", ".join(f"{k}={v}" for k, v in out.items())
+
+    def _job_discovery(self, now) -> str:
+        """Daily Atlas selection. Stored as a proposal; applied to the Atlas group only when
+        the owner has switched on auto-management. The personal group is never touched."""
+        if "hyperliquid" not in self.config.providers.enabled:
+            return "skipped: hyperliquid provider not enabled"
+        # The universe excludes the owner's instruments, so discovery waits for them.
+        if not self.conn.execute("SELECT 1 FROM personal_allocation WHERE confirmed_at IS NOT NULL"
+                                 " AND status IN ('resolved','alias') LIMIT 1").fetchone():
+            return "skipped: personal allocation not confirmed yet"
+        from ..atlas import selection
+        from ..providers import get_provider
+
+        prov = self._providers.setdefault("hyperliquid", get_provider("hyperliquid"))
+        out = selection.run_selection(self.conn, prov, now, sleep=self.sleep)
+        run = out["run"]
+        msg = f"run {run['run_id']}: {run['selected']} selected of {run['eligible']} eligible"
+        if selection.auto_manage_enabled(self.conn):
+            done = selection.apply_run(self.conn, run["run_id"], now, approve=True,
+                                       applied_by="auto-manage (owner setting)",
+                                       max_assets=self.config.watchlist.max_assets)
+            msg += f"; auto-applied: +{len(done['added'])} -{len(done['removed'])}"
+        else:
+            msg += "; waiting for owner approval"
+        return msg
 
     def _has_table(self, name: str) -> bool:
         return self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",

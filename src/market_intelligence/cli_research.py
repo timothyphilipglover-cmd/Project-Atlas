@@ -139,6 +139,9 @@ def register(sub) -> None:
     imp.add_argument("--permitted", action="store_true")
     imp.set_defaults(fn=cmd_traders_import)
     tr.add_parser("list").set_defaults(fn=cmd_traders_list)
+    from .cli_atlas import register_trader_extras
+
+    register_trader_extras(tr)
     st = tr.add_parser("study")
     st.add_argument("trader_id")
     st.set_defaults(fn=cmd_traders_study)

@@ -337,6 +337,9 @@ def build_parser() -> argparse.ArgumentParser:
     from . import cli_ui
 
     cli_ui.register(sub)
+    from . import cli_atlas
+
+    cli_atlas.register(sub)
     return p
 
 

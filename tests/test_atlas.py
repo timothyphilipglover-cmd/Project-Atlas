@@ -20,6 +20,7 @@ from market_intelligence.research import hl_traders, traders
 
 NOW = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
 FETCHED = "2026-12-12T09:00:00+00:00"
+NOSLEEP = lambda s: None  # noqa: E731
 
 MAIN = ["BTC", "ETH", "SOL", "HYPE", "ZEC", "PUMP", "TRUMP", "WLFI", "JUP", "ZETA"]
 XYZ = ["CRWD", "AVGO", "MU", "NVDA", "BE", "SOXL", "PANW", "TSLA", "SNDK", "NBIS", "AMZN", "GOLD", "GOOGL",
@@ -94,6 +95,7 @@ def test_owner_confirms_and_decides_and_report_asks_when_not_40(conn):
     assert rep["entries"] == 41 and rep["distinct_instruments"] == 37 and rep["needs_decision"] == 3
     assert not rep["final"]
     assert any("41 entries, not 40" in q for q in rep["questions"])
+    assert any(q.startswith("ZETA:") and "Zeta Global" in q for q in rep["questions"])
     assert any(q.startswith("SOLANA resolves to the same instrument as SOL") for q in rep["questions"])
 
     with pytest.raises(ApprovalRequired):
@@ -114,6 +116,8 @@ def test_owner_confirms_and_decides_and_report_asks_when_not_40(conn):
     rep = allocation.report(conn)
     assert rep["distinct_instruments"] == 39 and rep["on_watchlist"] == 39 and not rep["final"]
     assert any("exactly 40" in q for q in rep["questions"])
+    assert not any(q.startswith("SOLANA") for q in rep["questions"])  # alias confirmed by the owner
+    assert any("40 entries, not 40" not in q for q in rep["questions"])
 
     # Re-resolving later keeps the owner's confirmed decisions.
     kept = allocation.store(conn, allocation.resolve_entries(OWNER_LIST, catalogue(), names), NOW)
@@ -162,7 +166,7 @@ def universe(n=16):
 def test_selection_proposes_ten_with_reasons_and_never_touches_personal(conn, repo):
     repo.add(AssetSpec("crypto", "HYPERLIQUID", "BTC", "USDC", watch_group="personal"), approve=True)
     prov = FakeHL(universe(), gaps={"C03"}, short={"C04"})
-    out = selection.run_selection(conn, prov, NOW)
+    out = selection.run_selection(conn, prov, NOW, sleep=NOSLEEP)
     run, items = out["run"], out["items"]
     assert run["status"] == "proposed" and run["selected"] == 10 and run["limitation"] is None
     adds = [i for i in items if i["decision"] == "add"]
@@ -189,10 +193,10 @@ def test_selection_proposes_ten_with_reasons_and_never_touches_personal(conn, re
 
 def test_turnover_control_keeps_recent_incumbents(conn, repo):
     prov = FakeHL(universe(20))
-    first = selection.run_selection(conn, prov, NOW)
+    first = selection.run_selection(conn, prov, NOW, sleep=NOSLEEP)
     selection.apply_run(conn, first["run"]["run_id"], NOW, approve=True, applied_by="owner")
     later = NOW + timedelta(days=2)
-    second = selection.run_selection(conn, prov, later)
+    second = selection.run_selection(conn, prov, later, sleep=NOSLEEP)
     decisions = [i["decision"] for i in second["items"] if i["decision"] in ("add", "keep", "drop")]
     assert decisions.count("keep") == 10 and "add" not in decisions and "drop" not in decisions
     hist = selection.history(conn)
@@ -201,7 +205,7 @@ def test_turnover_control_keeps_recent_incumbents(conn, repo):
 
 def test_selection_reports_limitation_instead_of_inventing_coverage(conn):
     prov = FakeHL([mkt("", f"C{i:02d}", vol=50e6, oi=1e5) for i in range(4)])
-    out = selection.run_selection(conn, prov, NOW)
+    out = selection.run_selection(conn, prov, NOW, sleep=NOSLEEP)
     assert out["run"]["selected"] == 4 and "not filled to 10" in out["run"]["limitation"]
 
 
