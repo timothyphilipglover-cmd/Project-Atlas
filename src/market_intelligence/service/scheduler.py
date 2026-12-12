@@ -121,13 +121,28 @@ class Service:
             raise
 
     # -- jobs ----------------------------------------------------------------
-    def _watchlist(self) -> list[AssetKey]:
-        rows = self.conn.execute("SELECT asset_id FROM assets WHERE status='active' ORDER BY asset_id"
-                                 " LIMIT ?", (self.config.service.assets_per_tick,)).fetchall()
-        return [AssetKey.from_id(r[0]) for r in rows]
+    def _watchlist(self, job: str = "ingest") -> list[AssetKey]:
+        """Next bounded batch for `job`, round-robin over the active watchlist.
+
+        A persisted cursor (`cursor_<job>`) makes successive ticks cover every asset in
+        turn, including across restarts, while each tick stays bounded by
+        `service.assets_per_tick`.
+        """
+        n = self.config.service.assets_per_tick
+        ids = [r[0] for r in self.conn.execute("SELECT asset_id FROM assets WHERE status='active' ORDER BY asset_id")]
+        if not ids:
+            return []
+        if len(ids) <= n:
+            batch = ids
+        else:
+            cursor = self._state().get(f"cursor_{job}", "")
+            start = next((i for i, a in enumerate(ids) if a > cursor), 0)
+            batch = (ids[start:] + ids[:start])[:n]
+            self._set(f"cursor_{job}", batch[-1])
+        return [AssetKey.from_id(a) for a in batch]
 
     def _job_ingest(self, now) -> str:
-        keys = self._watchlist()
+        keys = self._watchlist("ingest")
         if not keys:
             return "no assets"
         provider_name = self.config.providers.enabled[0]
@@ -141,7 +156,7 @@ class Service:
         return f"{rep.resolved} resolved, {rep.missing} missing, {rep.invalidated} invalidated"
 
     def _job_analysis(self, now) -> str:
-        keys = self._watchlist()
+        keys = self._watchlist("analysis")
         if not keys:
             return "no assets"
         closed = self.conn.execute("SELECT DISTINCT asset_id FROM sim_positions WHERE status='open'").fetchall() \

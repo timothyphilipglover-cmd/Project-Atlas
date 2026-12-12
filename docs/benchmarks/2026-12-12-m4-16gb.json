@@ -1,0 +1,98 @@
+{
+  "phases": {
+    "migrate": {
+      "wall_s": 0.004,
+      "cpu_s": 0.004,
+      "rss_mb_after": 30.2
+    },
+    "register_50_assets": {
+      "wall_s": 0.002,
+      "cpu_s": 0.002,
+      "rss_mb_after": 30.4
+    },
+    "tick_1 default batch (10 assets: ingest+outcomes+analysis+alerts, cold)": {
+      "wall_s": 0.233,
+      "cpu_s": 0.228,
+      "rss_mb_after": 40.1
+    },
+    "idle_tick (nothing due)": {
+      "wall_s": 0.0,
+      "cpu_s": 0.0,
+      "rss_mb_after": 40.1
+    },
+    "full_tick_50_assets (next day: incremental ingest + analysis of all 50)": {
+      "wall_s": 0.518,
+      "cpu_s": 0.516,
+      "rss_mb_after": 63.9
+    },
+    "analysis_only_50_assets (5 horizons each)": {
+      "wall_s": 0.447,
+      "cpu_s": 0.443,
+      "rss_mb_after": 66.9
+    },
+    "dashboard_overview_render": {
+      "wall_s": 0.094,
+      "cpu_s": 0.086,
+      "rss_mb_after": 69.1
+    },
+    "dashboard_asset_render": {
+      "wall_s": 0.006,
+      "cpu_s": 0.006,
+      "rss_mb_after": 68.2
+    },
+    "dashboard_accuracy_render": {
+      "wall_s": 0.001,
+      "cpu_s": 0.001,
+      "rss_mb_after": 68.2
+    }
+  },
+  "rss_mb_python_start": 18.8,
+  "rss_mb_after_imports": 28.8,
+  "tick_1_actions": {
+    "ingest": "ok: 5426 inserted, 0 rejected (10 assets)",
+    "outcomes": "0 resolved, 0 missing, 0 invalidated",
+    "analysis": "50 forecasts created, 0 existing",
+    "alerts": "evaluated=0, queued=0, suppressed=0, invalidations=0, disabled=1, permission_errors=0"
+  },
+  "idle_tick_ms_median": 0.08,
+  "ticks_to_cover_50_assets": 5,
+  "full_tick_actions": {
+    "ingest": "ok: 48 inserted, 0 rejected (50 assets)",
+    "outcomes": "20 resolved, 0 missing, 0 invalidated",
+    "analysis": "250 forecasts created, 0 existing",
+    "alerts": "evaluated=0, queued=0, suppressed=0, invalidations=0, disabled=1, permission_errors=0"
+  },
+  "queues": {
+    "ai_jobs": 0,
+    "research_candidates": 21
+  },
+  "providers": [
+    {
+      "provider": "fixture",
+      "status": "active",
+      "last_success_at": "2025-07-01T23:00:00+00:00",
+      "last_error": null,
+      "consecutive_failures": 0,
+      "requests_total": 100
+    }
+  ],
+  "counts": {
+    "forecasts": 600,
+    "alerts": 0,
+    "observations": 22919,
+    "assets_active": 50
+  },
+  "db_mb": 15.59,
+  "peak_rss_mb": 70.1,
+  "environment": {
+    "version": "0.1.0",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "chip": "Apple M4",
+    "memory_gb": 16.0,
+    "measured_at": "2026-12-12T07:34:31+00:00",
+    "optional_inference": "not measured (Ollama/Claude disabled)",
+    "data": "50 synthetic fixture assets; no network"
+  }
+}

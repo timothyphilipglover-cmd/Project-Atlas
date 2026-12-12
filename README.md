@@ -3,20 +3,123 @@
 Local, research-only market analysis and simulated evaluation for macOS.
 **Research / simulation only. Not personalised advice. No real-money execution.**
 
-## Quick start (no install needed)
+Everything runs on this Mac: no accounts, no paid services, no network calls unless you
+explicitly enable the optional local AI. The runtime is Python's standard library plus
+SQLite; `pytest` is the only development dependency.
+
+## Setup
 
 ```sh
-uv venv --python 3.12 .venv && uv pip install --python .venv pytest   # once, if .venv is missing
-bin/mi doctor                       # environment, storage, migrations, watchlist health
-bin/mi fixtures load                # preview demo assets
-bin/mi fixtures load --approve      # add them (explicit approval required)
-bin/mi asset list
-bin/mi asset add stock XNAS AAPL USD --approve
-bin/mi asset remove stock:XNAS:AAPL:USD
-.venv/bin/python -m pytest          # tests
+uv venv --python 3.12 .venv && uv pip install --python .venv pytest   # one time
+bin/mi doctor          # macOS, Python, data dir, migrations, watchlist health
 ```
 
-Use `bin/mi --data-dir /tmp/mi-scratch ...` to try things without touching the
-real data directory (`~/Library/Application Support/MarketIntelligence`).
+`bin/mi` works from the project folder; use `bin/mi --data-dir /tmp/mi-scratch ...` to try
+things without touching the real data directory
+(`~/Library/Application Support/MarketIntelligence`, override with `$MI_DATA_DIR`).
+Configuration is `config/config.example.toml` copied to `config/config.toml` (git-ignored);
+it is validated strictly and rejects unknown sections and secret-like keys. Credentials do
+not belong in it at all — this build has no execution or brokerage features.
 
-See `PROJECT_STATE.md` for status and `CLAUDE.md` for constraints.
+## Demo mode (works offline, no provider needed)
+
+```sh
+bin/mi fixtures load              # preview the 11 demo assets
+bin/mi fixtures load --approve    # add them (additions always need --approve)
+bin/mi data ingest                # synthetic seeded history; every row is flagged synthetic
+bin/mi analyze                    # 1–5 horizon research records
+bin/mi sim init                   # hypothetical paper account, 100,000 starting balance
+```
+
+Fixture data is **synthetic demo data, not market prices**. It exercises the whole pipeline
+deterministically (planted gaps and optional fault injection included); it is not evidence of
+any predictive ability.
+
+## Daily use
+
+```sh
+bin/mi asset list | add | remove        # watchlist, max 50 stocks + crypto combined
+bin/mi data ingest [--faults]          # fetch/validate/store; rejected rows are reported
+bin/mi data freshness                  # current / stale / incomplete / unavailable per asset
+bin/mi analyze                         # screening + forecasts, stored as-of
+bin/mi forecast list --asset stock:XNAS:AAPL:USD
+bin/mi outcomes resolve                # score due forecasts on their exact endpoint
+bin/mi evaluate run --class stock --horizon 1   # purged walk-forward vs baselines
+bin/mi models list                     # candidates, promotions, rollbacks (manual only)
+bin/mi research run | traders import | ai status
+bin/mi sim open|close|summary|history  # paper ledger only
+bin/mi ui serve --open                 # dashboard at http://127.0.0.1:8765/
+```
+
+`mi ui serve` binds to loopback only. Closing the browser or stopping the UI does **not**
+stop monitoring; that is the background service's job.
+
+## Background service and alerts (opt-in)
+
+```sh
+bin/mi service run            # foreground; Ctrl-C stops it (state is checkpointed)
+bin/mi service once           # one tick
+bin/mi service status         # health, queues, provider state, last successes
+bin/mi service install --approve [--dry-run]   # launch at login (LaunchAgent)
+bin/mi service uninstall
+bin/mi alerts test            # one visibly-labelled TEST notification
+```
+
+Alerts are disabled by default. When enabled they fire only for validated STRONG states and
+invalidations, with deduplication, idle cooldown and quiet hours; a denied notification
+permission is recorded, never fatal. No promise is made about ticks while the Mac is asleep
+or off — the service runs one catch-up tick after wake.
+
+## Backup and restore
+
+```sh
+bin/mi db backup                     # consistent online backup + sha256 manifest → <data>/backups
+bin/mi db verify <file.db>           # integrity, checksum, migration checks — no writes
+bin/mi db restore <file.db> --approve   # verifies first, saves a pre-restore copy, then replaces
+```
+
+Restore refuses to run while the background service holds its lock and refuses backups whose
+schema is newer than this checkout or whose bytes don't match the manifest. Restores are
+reversible: the replaced database is kept as `pre-restore-*.db`.
+
+## Tests and benchmarks
+
+```sh
+.venv/bin/python -m pytest -o addopts="" -q        # full suite (unit, integration, e2e)
+PYTHONPATH=src .venv/bin/python scripts/bench.py   # 50-asset workload measurements
+```
+
+Latest measurements are in `docs/benchmarks/` (measurement machine: Apple M4, 16 GB,
+macOS 27.2.1). On that machine a full 50-asset tick took ~0.5 s of CPU and peak RSS was
+~70 MB. These numbers describe that machine only.
+
+## Providers and integrations
+
+- `fixture` — active by default; deterministic synthetic data.
+- Legend — adapter present but **inactive**. Public documentation shows an own-account trading
+  API with no market data and terms that disallow bots; nothing is enabled. See
+  `docs/providers/legend.md`.
+- Manual CSV import — user-provided files with provenance and consent recorded.
+- OpenBB / GS Quant / TradingAgents — reviewed, all deferred with reasons in
+  `docs/integrations/oss-evaluation.md`.
+- Ollama — optional, off by default, loopback only, bounded queue, budget and timeout.
+- Claude — disabled gate in this build; enabling it is a configuration error. Nothing here
+  requires Claude or Ollama.
+
+## Limitations
+
+- Signals are research records: uncalibrated probabilities are shown as such, STRONG labels
+  require an explicitly promoted, validated model; fixture models are never promoted.
+- Windows of evaluation are short on demo data; sparse segments are flagged SPARSE and must
+  not be interpreted.
+- Calendars: US holidays are tabulated 2024–2027; XETR/XTKS use weekday approximations and
+  are marked unverified. Early closes are not modelled.
+- The UI is a loopback web dashboard because this Python lacks Tk; it is not a native
+  SwiftUI app.
+- Launch-at-login and wake behaviour were verified by dry run and process checks, not by a
+  full login/logout cycle on a reboot schedule. Notifications were verified to be accepted by
+  `osascript`; actual banners depend on Notification Center settings.
+- No profitability or predictive-performance claim is made or implied anywhere.
+
+See `PROJECT_STATE.md` for the acceptance checklist and measured results, and `CLAUDE.md`
+for the constraints the code must keep.

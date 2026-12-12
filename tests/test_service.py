@@ -335,3 +335,23 @@ def test_cli_service_once_and_status(tmp_path, capsys):
     assert main(["--data-dir", d, "service", "pause"]) == 0
     assert main(args + ["service", "once"]) == 0
     assert "paused" in capsys.readouterr().out
+
+
+def test_watchlist_batches_rotate_over_every_asset(repo, conn):
+    """With more assets than assets_per_tick, successive ticks cover all of them."""
+    from market_intelligence.registry import AssetSpec as Spec
+
+    repo.add_many([Spec("crypto", "COINBASE", f"RR{i:02d}", "USD") for i in range(23)], approve=True)
+    ids = sorted(r[0] for r in conn.execute("SELECT asset_id FROM assets WHERE status='active'"))
+    svc = service(conn, Clock(NOW))
+    batches = []
+    for _ in range(3):
+        batch = [k.asset_id for k in svc._watchlist("ingest")]
+        assert len(batch) == 10  # bounded work every tick
+        batches.append(batch)
+    assert len(set().union(*map(set, batches))) == 23  # third batch wrapped to fill up
+    assert batches[1][0] == ids[10] and batches[2][0] == ids[20]
+    # cursor persists across a restart (new Service instance continues where it left off)
+    assert service(conn, Clock(NOW))._watchlist("ingest")[0].asset_id == ids[7]
+    # jobs keep independent cursors: analysis has not run yet
+    assert svc._watchlist("analysis")[0].asset_id == ids[0]

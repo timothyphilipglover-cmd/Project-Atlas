@@ -291,3 +291,102 @@ inspection command.
   `/accuracy`, `/portfolio`, `/traders`, `/settings`, `/health` → 200; unknown → 404; bad
   token → 403; `lsof` shows LISTEN on 127.0.0.1:8765 only.
 - Full suite: `254 passed in 5.80s` (`pytest -o addopts="" -q`).
+
+---
+
+## Milestone 8 — Final verification and release (Prompt 08)
+
+### Defects found and fixed in this pass
+1. **Real notifications never displayed.** The alert text was embedded as JSON string
+   literals in AppleScript source. `json.dumps` escapes non-ASCII as `\uXXXX`, which
+   AppleScript can't parse, and every title contains "—", so `osascript` failed with exit 1
+   and the failure was misreported as "notifications may be denied". The text is now passed
+   as argv to a fixed script. This also means untrusted text can never become AppleScript.
+   Reproduced on this Mac before the fix (`syntax error -2741`); delivery is accepted after it.
+2. **A validated STRONG state could be hidden.** Every active model ran for every asset
+   class and horizon. Out-of-scope models wrote abstaining NO_ACTION records with the same
+   as-of, and `latest_forecasts` kept one of them arbitrarily. Now `models_for()` writes
+   exactly one active record per (asset, horizon, as-of), and the baseline covers horizons
+   with no in-scope learned model. Regression test added; one old test that asserted the
+   faulty behaviour was corrected.
+3. **The service only ever refreshed the first 10 assets.** `_watchlist()` always took the
+   first `assets_per_tick` ids, so with 50 assets the other 40 were never ingested or
+   analysed. It now uses a persisted round-robin cursor per job (bounded work per tick,
+   full coverage in ⌈50/10⌉ = 5 ticks, survives restarts). Regression test added.
+4. **Backup/restore was missing.** Added `mi db backup|verify|restore` (see below).
+
+### Acceptance checklist (spec §23 + Prompt 08)
+Legend: PASS = verified by observed test or command output · PARTIAL · NOT TESTED · N/A
+
+| Area | Criterion | Result | Evidence |
+|---|---|---|---|
+| Data | ≤ 50 combined assets, enforced twice | PASS | repository + trigger tests; bench registers exactly 50 |
+| Data | Explicit approval for additions | PASS | `approve is True` tests; CLI exit 3 |
+| Data | Verified provider access | PARTIAL | fixture verified; Legend inactive (no permitted data API); no real provider enabled |
+| Data | Freshness / missing-data status visible | PASS | freshness tests; dashboard columns; stale marks in ledger |
+| Data | No duplicate records | PASS | unique constraints, conflict detection, alert dedupe tests |
+| Data | Offline fixtures | PASS | whole suite + demo run offline |
+| Forecasts | Separate 1–5 day records | PASS | e2e: 15 records = 3 assets × 5 horizons |
+| Forecasts | Reproducible as-of inputs, no leakage | PASS | `test_no_lookahead_features_identical_with_future_data`, purged splits |
+| Forecasts | No fabricated confidence; explicit abstentions | PASS | e2e asserts `probability_up` is NULL unless calibrated; no STRONG without a gate |
+| Forecasts | Immutable forecasts and outcomes | PASS | trigger tests (UPDATE/DELETE abort) in e2e |
+| Learning | Chronological evaluation, leakage tests | PASS | `test_evaluation.py` |
+| Learning | Baseline comparison, calibration, sample counts | PASS | matched-sample comparisons; SPARSE flag shown on dashboard (e2e) |
+| Learning | Shadow / rollback | PASS | promotion/rollback tests; candidates never auto-promote |
+| Integrations | OpenBB, GS Quant, TradingAgents reviewed | PASS (deferred) | `docs/integrations/oss-evaluation.md` |
+| Integrations | Optional Ollama/Claude, no dependency on either | PASS | both off; full suite and benchmark run without them |
+| Traders | Manual selection, permitted data, independent validation | PASS | trader import tests; features inactive until validated |
+| Ops | Service survives UI closure | PASS | real processes: UI killed, service PID alive, ticks recorded |
+| Ops | Survives temporary failures | PASS | backoff/recovery and fault-injection tests |
+| Ops | No promise of sleep/offline operation | PASS | catch-up tick only; README wording |
+| Ops | Wake recovery on real hardware | NOT TESTED | simulated (missed ticks collapse); Mac was not put to sleep |
+| Ops | Launch-at-login on real hardware | NOT TESTED | plist dry run verified (RunAtLoad, KeepAlive on failure, argv); not installed, to avoid changing login items without your approval |
+| Ops | Notifications respect permissions + dedupe | PASS / PARTIAL | dedupe/cooldown/quiet-hours/denial tests; `mi alerts test` accepted by osascript (exit 0); whether the banner appeared depends on Notification Center settings and was not visually confirmed |
+| Ops | Backup / restore | PASS | tests (round trip, tamper, junk, newer schema, lock); real CLI round trip |
+| Ops | Measured Mac resource use | PASS (this machine) | below; M4 Pro target not measured |
+| UI | States, reasoning, history, health, paper positions | PASS | screen tests + HTTP smoke test |
+| Safety | No real-money execution, credential requests or copy-trading | PASS | `test_security.py` source scan, route/CLI allow-lists |
+| Safety | Untrusted content cannot issue commands | PASS | injection flagging; argv-only notifications; no eval/exec/shell |
+| Safety | Secrets/config/log redaction | PASS | config rejects credential keys; redaction test; git scan |
+| Deps | Licences / pins | PASS | runtime stdlib only (`dependencies = []`); pytest is dev only |
+
+### Measured results (`scripts/bench.py`, `docs/benchmarks/2026-12-12-m4-16gb.json`)
+Machine: MacBook Pro Mac16,1, **Apple M4 (not M4 Pro)**, 16 GB, macOS 27.2.1, Python 3.12.16.
+50 synthetic fixture assets (25 stocks, 25 crypto), no network, AI disabled.
+
+| Measure | Result |
+|---|---|
+| RSS after imports | 28.8 MB |
+| Idle tick (nothing due), median of 20 | 0.08 ms |
+| First tick, default batch of 10 assets (cold ingest + analysis) | 0.23 s wall / 0.23 s CPU |
+| Full tick, all 50 assets (incremental ingest + 250 forecasts) | 0.52 s wall / 0.52 s CPU |
+| Analysis only, 50 assets × 5 horizons | 0.45 s |
+| Dashboard render: overview / asset / accuracy | 94 ms / 6 ms / 1 ms |
+| Peak RSS (whole run) | 70.1 MB |
+| Database size (22.9k observations, 600 forecasts) | 15.6 MB |
+| Ticks to cover all 50 assets at default batch size | 5 |
+| Provider requests (fixture, whole run) | 100 |
+| Queues at end | ai_jobs 0, research_candidates 21 |
+| Optional inference | not measured (disabled, not installed) |
+
+The 16 GB budget is comfortably met **on this M4 machine**. That is not a measurement on the
+M4 Pro target, and fixture data is far smaller per request than a real provider.
+
+### Tests
+Full suite: `273 passed in 6.49s` (`.venv/bin/python -m pytest -o addopts="" -q`).
+New in this milestone: `tests/test_e2e.py` (fixture → screening → forecast → persistence →
+simulated alert → outcomes → evaluation → dashboard; leakage; backup/restore),
+`tests/test_security.py`, and regressions for fixes 2 and 3.
+
+### Release readiness
+**Ready as a local research/demo build on fixture data.** Not ready for real-market research
+until these blockers are resolved:
+1. No permitted live market-data provider is enabled (Legend has no data API; choose and
+   verify a provider and its terms).
+2. No model has passed promotion on real data, so STRONG states never appear in normal use
+   (by design).
+3. Launch-at-login and wake recovery have not been exercised on real hardware; run
+   `bin/mi service install --approve`, log out and in, then check `bin/mi service status`.
+4. Non-US calendars are approximations.
+Unsupported features stay disabled: alerts (opt-in), LaunchAgent (opt-in), Ollama (off),
+Claude (hard-disabled), Legend (inactive), trader-derived features (inactive).
