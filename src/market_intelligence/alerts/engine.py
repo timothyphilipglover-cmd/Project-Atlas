@@ -37,11 +37,21 @@ class MacNotifier:
         if self.runner is None:
             self.runner = self._osascript
 
+    # Fixed script; title and body arrive as argv, so alert text (which may contain
+    # untrusted asset names or notes) is never parsed as AppleScript source.
+    SCRIPT = ("on run argv", 'display notification (item 2 of argv) with title (item 1 of argv)'
+              ' sound name "Glass"', "end run")
+
+    @staticmethod
+    def command(title: str, body: str) -> list[str]:
+        cmd = ["osascript"]
+        for line in MacNotifier.SCRIPT:
+            cmd += ["-e", line]
+        return cmd + [str(title), str(body)]
+
     @staticmethod
     def _osascript(title: str, body: str) -> int:
-        script = (f'display notification {json.dumps(body)} with title {json.dumps(title)}'
-                  ' sound name "Glass"')
-        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(MacNotifier.command(title, body), capture_output=True, text=True, timeout=10)
         return proc.returncode
 
     def send(self, title: str, body: str) -> None:

@@ -167,3 +167,23 @@ def test_candidate_queue_is_bounded(seeded):
     assert len(report.candidates) <= 1
     statuses = [r[0] for r in seeded.execute("SELECT status FROM research_candidates")]
     assert "dropped" in statuses
+
+
+def test_models_are_scoped_to_class_and_horizon():
+    """Out-of-scope models must not write competing abstentions that hide the active record."""
+    from market_intelligence.forecasts.decision import Gate
+    from market_intelligence.forecasts.engine import models_for
+
+    class M:
+        def __init__(self, mid, cls, h):
+            self.model_id, self.version, self.spec = mid, "1", {"asset_class": cls, "horizon": h}
+
+    stock_h1, crypto_h2, shadow = M("ls1", "stock", 1), M("lc2", "crypto", 2), M("cand", "stock", 1)
+    resolved = [(stock_h1, Gate.closed(), "active"), (crypto_h2, Gate.closed(), "active"),
+                (shadow, Gate.closed(), "shadow")]
+    got = models_for(resolved, "stock", 1)
+    assert [(m.model_id, r) for m, _, r in got] == [("ls1", "active"), ("cand", "shadow")]
+    got = models_for(resolved, "crypto", 2)
+    assert [(m.model_id, r) for m, _, r in got] == [("lc2", "active")]
+    got = models_for(resolved, "crypto", 3)  # nothing learned covers it → transparent baseline
+    assert [r for _, _, r in got] == ["active"] and got[0][0].model_id.startswith("baseline")

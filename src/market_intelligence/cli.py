@@ -158,6 +158,47 @@ def cmd_db_status(ctx: Context) -> int:
     )
     return EXIT["ok"]
 
+def cmd_db_backup(ctx: Context) -> int:
+    from .db.backup import create_backup
+
+    ctx.conn  # ensure migrated before snapshotting
+    dest = Path(ctx.args.out) if ctx.args.out else ctx.data_dir / "backups"
+    res = create_backup(ctx.db_file, dest, ctx.clock.now())
+    _emit(ctx, res, f"backup written: {res['path']} ({res['bytes']} bytes, sha256 {res['sha256'][:12]}…, "
+                    f"integrity {res['integrity']})")
+    return EXIT["ok"]
+
+
+def cmd_db_verify(ctx: Context) -> int:
+    from .db.backup import verify_backup
+
+    res = verify_backup(Path(ctx.args.file))
+    _emit(ctx, res, f"backup OK: integrity {res['integrity']}, manifest {res['manifest']}, "
+                    f"migrations {', '.join(res['migrations'])}, counts {res['counts']}")
+    return EXIT["ok"]
+
+
+def cmd_db_restore(ctx: Context) -> int:
+    from .db.backup import restore_backup
+    from .service.health import AlreadyRunning, ServiceLock
+
+    lock = ServiceLock(ctx.data_dir / "service.lock")
+    try:
+        lock.acquire()  # held for the whole restore so the service cannot start mid-copy
+    except AlreadyRunning:
+        print("error: the background service is running; stop it (Ctrl-C the "
+              "service run, or mi service uninstall) before restoring", file=sys.stderr)
+        return 12
+    try:
+        res = restore_backup(ctx.db_file, Path(ctx.args.file), ctx.data_dir / "backups",
+                             ctx.clock.now(), approve=ctx.args.approve, service_running=False)
+    finally:
+        lock.release()
+    _emit(ctx, res, f"restored from {res['restored_from']}; previous database saved as "
+                    f"{res['safety_backup']}; counts {res['counts']}")
+    return EXIT["ok"]
+
+
 
 def cmd_asset_list(ctx: Context) -> int:
     repo = ctx.repo()
@@ -246,6 +287,16 @@ def build_parser() -> argparse.ArgumentParser:
     db = sub.add_parser("db", help="database").add_subparsers(dest="sub", required=True)
     db.add_parser("migrate").set_defaults(fn=cmd_db_migrate)
     db.add_parser("status").set_defaults(fn=cmd_db_status)
+    bk = db.add_parser("backup", help="consistent online backup with checksum manifest")
+    bk.add_argument("--out", help="directory (default: <data dir>/backups)")
+    bk.set_defaults(fn=cmd_db_backup)
+    vf = db.add_parser("verify", help="verify a backup file without restoring it")
+    vf.add_argument("file")
+    vf.set_defaults(fn=cmd_db_verify)
+    rs = db.add_parser("restore", help="verify then restore a backup (requires --approve)")
+    rs.add_argument("file")
+    rs.add_argument("--approve", action="store_true")
+    rs.set_defaults(fn=cmd_db_restore)
 
     asset = sub.add_parser("asset", help="watchlist (max 50 stocks + crypto combined)")
     asub = asset.add_subparsers(dest="sub", required=True)

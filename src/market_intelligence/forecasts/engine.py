@@ -66,6 +66,26 @@ class AnalysisReport:
 Resolver = Callable[[sqlite3.Connection, str], list]  # -> [(model, gate, role)]
 
 
+def _in_scope(model, asset_class: str, horizon: int) -> bool:
+    spec = getattr(model, "spec", None) or {}
+    return spec.get("asset_class") in (None, asset_class) and spec.get("horizon") in (None, horizon)
+
+
+def models_for(resolved: list, asset_class: str, horizon: int) -> list:
+    """Models that apply to one (asset class, horizon).
+
+    Exactly one *active* forecast is written per asset, horizon and as-of: the first
+    in-scope active model, or the transparent baseline when no learned model covers this
+    scope. Out-of-scope models are skipped rather than writing abstentions that would
+    compete with, and could hide, the real active record.
+    """
+    scoped = [m for m in resolved if _in_scope(m[0], asset_class, horizon)]
+    active = [m for m in scoped if m[2] == "active"][:1]
+    if not active:
+        active = [(BASELINES[DEFAULT_MODEL_ID], Gate.closed(), "active")]
+    return active + [m for m in scoped if m[2] != "active" and m[0].model_id != active[0][0].model_id]
+
+
 def default_resolver(conn, asset_class):
     return [(BASELINES[DEFAULT_MODEL_ID], Gate.closed(), "active")]
 
@@ -110,9 +130,10 @@ def analyze(
             if peers and table and table[-1]["roc20"] is not None:
                 rs20 = table[-1]["roc20"] - median(peers)
             fresh = assess_freshness(conn, key, as_of, settings.provider_order, settings.stale_after)
-            for model, gate, role in resolver(conn, key.asset_class):
-                models_used.add(f"{model.model_id}@{model.version}")
-                for h in settings.horizons:
+            resolved = resolver(conn, key.asset_class)
+            for h in settings.horizons:
+                for model, gate, role in models_for(resolved, key.asset_class, h):
+                    models_used.add(f"{model.model_id}@{model.version}")
                     rec = _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, model, gate,
                                            role, h, as_of, settings, key.asset_id in positions)
                     if insert_forecast(conn, rec):

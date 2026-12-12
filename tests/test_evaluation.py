@@ -285,11 +285,14 @@ def test_engine_uses_promoted_model_with_calibrated_probabilities(seeded):
     promote(seeded, "logistic_stock", res.registered, "tim", good, res.run_id)
     analyze(seeded, [AAPL], datetime(2025, 7, 1, 23, tzinfo=timezone.utc), AnalysisSettings())
     rows = [r for r in latest_forecasts(seeded, AAPL.asset_id) if r["model_role"] == "active"]
-    assert rows and all(r["model_id"] == "logistic_v1" for r in rows)
+    assert len(rows) == 5  # exactly one active record per horizon
     h1 = [r for r in rows if r["horizon"] == 1][0]
+    assert h1["model_id"] == "logistic_v1"
     assert h1["probability_status"] in ("calibrated", "not_calibrated")
+    # the model is scoped to its horizon: other horizons fall back to the transparent baseline
+    # instead of writing competing abstentions
     other = [r for r in rows if r["horizon"] != 1]
-    assert all(r["predicted_direction"] == "abstain" for r in other)  # model scoped to its horizon
+    assert all(r["model_id"].startswith("baseline") for r in other)
 
 
 def test_shadow_forecasts_are_recorded_separately(seeded):
