@@ -1,11 +1,10 @@
 import json
-import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from market_intelligence.alerts.engine import (AlertConfig, MacNotifier, NotificationPermission,
-                                               evaluate, in_quiet_hours, send_test)
+from market_intelligence.alerts.engine import (AlertConfig, NotificationPermission, evaluate,
+                                               in_quiet_hours, send_test)
 from market_intelligence.clock import FixedClock
 from market_intelligence.config import Config
 from market_intelligence.data.ingest import ingest

@@ -15,16 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 
 from .. import __version__
 from ..analysis.features import feature_table, snapshot
 from ..calendars import calendar_for, calendar_version
 from ..clock import utc_iso
 from ..data.store import load_series, preferred_provider
-from ..db.connection import write_transaction
 from ..forecasts.conventions import direction_of, label
 from ..registry import AssetKey
 from .learned import PlattCalibrator, LogisticRegression, vector

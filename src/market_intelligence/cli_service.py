@@ -9,7 +9,8 @@ from pathlib import Path
 from .alerts.engine import AlertConfig, MacNotifier, evaluate, send_test
 from .errors import ApprovalRequired
 from .service import health, launchagent
-from .service.scheduler import AlreadyRunning, Service, ServiceLock
+from .service.health import AlreadyRunning, ServiceLock
+from .service.scheduler import Service
 
 
 def _service(ctx, notifier=None) -> Service:

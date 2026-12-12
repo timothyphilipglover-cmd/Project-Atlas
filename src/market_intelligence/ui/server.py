@@ -20,8 +20,6 @@ import html
 import json
 import secrets
 import sqlite3
-import threading
-from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse

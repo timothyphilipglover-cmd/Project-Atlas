@@ -14,7 +14,7 @@ import logging
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from ..alerts.engine import AlertConfig, evaluate as evaluate_alerts
 from ..clock import Clock, parse_utc, utc_iso
@@ -24,7 +24,6 @@ from ..forecasts.engine import AnalysisSettings, analyze
 from ..providers import get_provider
 from ..registry import AssetKey
 from . import health
-from .health import AlreadyRunning, ServiceLock
 
 log = logging.getLogger(__name__)
 JOBS = ("ingest", "outcomes", "analysis", "alerts")

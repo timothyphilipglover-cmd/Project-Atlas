@@ -563,7 +563,7 @@ Changed expectations (by design):
 - `PROJECT_STATE.md` and both `.docx` files now live in `info/`; CLAUDE.md and README.md
   point there.
 
-## Provider milestone — lawful historical data (2026-12-12, uncommitted)
+## Provider milestone — lawful historical data (2026-12-12, commit 2005540)
 Decision record: `docs/providers/decision-record-2026-12-12.md`. Legend recheck appended to
 `docs/providers/legend.md` §7.
 
@@ -652,7 +652,7 @@ the fixture generator (AAPL, 2024-01-02 to 2025-06-30).
 - Adjustment (splits and dividends) is whatever the file says, via the optional
   `adjustment` column (default `none`). Stooq data is reportedly unadjusted.
 
-## Versioned calendars (2026-12-12, uncommitted)
+## Versioned calendars (2026-12-12, commit 2005540)
 Docs: `docs/calendars.md` (sources, retrieval dates, coverage, unsupported list). Version
 `cal-2026.12.12+tz2026f`: the calendar tables plus the system IANA tz database read by
 `zoneinfo`.
@@ -734,7 +734,7 @@ Deliberately changed expectations:
 
 In the fixture demo, XETR and XTKS forecasts dated in 2024–2025 now abstain, by design.
 
-## Dashboard pass (2026-12-12, uncommitted)
+## Dashboard pass (2026-12-12, commit 2005540)
 The request was "improve the dashboard". Changes in `ui/render.py` and `ui/server.py`
 were written test-first, in `tests/test_dashboard_design.py` (8 tests).
 
@@ -789,3 +789,38 @@ removed.
   Settings, Traders.
 - Dark mode and the ≤640px layout are styled but were **not** viewed.
 
+
+## Repository clean-up and stability pass (2026-12-12)
+
+Scope: health, market-data verification, test/build checks, security review. No features,
+no schema changes, no data-directory checks against the real store.
+
+**Fixed.**
+- 19 unused imports removed across 11 modules and tests (AST scan; `from __future__ import
+  annotations` excluded as a false positive).
+- `cli_ui.py` no longer uses `__import__` to reach the dashboard class; it imports it plainly.
+- `cli_service.py` now imports `AlreadyRunning`/`ServiceLock` from `service.health`, their
+  defining module, instead of relying on a re-export from `service.scheduler`; the unused
+  re-export is gone.
+
+**Verified.**
+- Full suite after the edits: 347 passed in 18.78s. `compileall` clean over `src`, `tests`,
+  `scripts`. No linters, type checkers or build backends are installed in `.venv`
+  (stdlib-only runtime), so none were run; `pyproject.toml` declares hatchling only.
+- End-to-end market data in a temporary `--data-dir`: migrations 0001–0011 applied;
+  fixtures loaded 11 assets; ingest stored 9,830 rows with 0 rejected; `data status` shows
+  all series current, with XTKS flagged `calendar-unverified` rather than assumed open.
+- Manual-import guards: no `--permitted` → exit 3; restricted source label ("Legend
+  export") → exit 7 with the reason; a second source for a one-source series → exit 7;
+  inconsistent OHLC and duplicate dates recorded as rejections and kept out of bars; a
+  clean CSV imported three sessions, visible via `data show`.
+- Security: no secret-looking strings or credential files in tracked files; dashboard binds
+  loopback hosts with Host-header validation; no order/brokerage/execution surface exists
+  (only the documenting docstring and the config key denylist); `sim open` still requires
+  `--approve`. Redaction, loopback and secret-key tests pass with the suite.
+- The real data directory was not touched; migrations 0009–0011 apply on the next `bin/mi`
+  run (rehearsal on a copy passed in the calendar milestone).
+
+**Known limits.** No network provider is enabled, so external-failure behaviour is exercised
+only through fixtures and unit tests. `db verify` was not run (it expects a file argument;
+covered by tests). Nothing was pushed; no remote is configured.

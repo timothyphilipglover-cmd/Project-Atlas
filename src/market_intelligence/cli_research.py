@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 
 from .cli_data import _keys
 from .clock import utc_iso
-from .errors import AIUnavailable
 from .optional.ai import AIAdapters
 from .research import traders
 from .research.modules import run_modules, store_notes

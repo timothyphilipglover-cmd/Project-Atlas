@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from ..calendars import CalendarUnknown, calendar_for
-from ..clock import parse_utc, utc_iso
+from ..clock import utc_iso
 from ..db.connection import write_transaction
 from ..forecasts.conventions import MISSING_GRACE_SESSIONS, direction_of
 from ..forecasts.store import ForecastView

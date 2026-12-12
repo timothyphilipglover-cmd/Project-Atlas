@@ -1,7 +1,5 @@
 import json
-import sqlite3
 from datetime import date, datetime, timezone
-from pathlib import Path
 
 import pytest
 

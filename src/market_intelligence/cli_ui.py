@@ -73,10 +73,9 @@ def cmd_ui_serve(ctx) -> int:
 
 
 def cmd_ui_export(ctx) -> int:
-    from .ui.server import make_server  # noqa: F401  (shares the connection settings)
+    from .ui.server import Dashboard
 
-    dash = __import__("market_intelligence.ui.server", fromlist=["Dashboard"]).Dashboard(
-        ctx.data_dir, ctx.config, ctx.clock)
+    dash = Dashboard(ctx.data_dir, ctx.config, ctx.clock)
     conn = dash.conn()
     try:
         pages = {"index": dash.overview(conn), "accuracy": dash.accuracy(conn),
