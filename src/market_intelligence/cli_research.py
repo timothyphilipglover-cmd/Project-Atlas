@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from .cli_data import _keys
 from .clock import utc_iso
+from .analysis.instruments import instrument_type_for, periods_per_year
 from .optional.ai import AIAdapters
 from .research import traders
 from .research.modules import run_modules, store_notes
@@ -110,7 +111,8 @@ def cmd_ai_draft(ctx) -> int:
         print("error: no observations for this asset; run `mi data ingest` first", file=sys.stderr)
         return 9
     bars = load_series(ctx.conn, key.asset_id, provider)
-    table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
+    table = feature_table(bars, periods_per_year(
+        key.asset_class, key.venue, instrument_type_for(ctx.conn, key)))
     snap = snapshot(bars, table, len(bars) - 1)
     evidence = [s.summary for s in group_signals(snap)]
     adapters = AIAdapters(ctx.config.ai)

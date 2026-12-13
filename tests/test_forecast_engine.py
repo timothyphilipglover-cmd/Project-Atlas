@@ -1,4 +1,5 @@
 from datetime import date, datetime, timezone
+from dataclasses import replace
 
 import pytest
 
@@ -15,6 +16,19 @@ from market_intelligence.registry import AssetKey, AssetSpec
 NOW = datetime(2025, 6, 30, 23, 0, tzinfo=timezone.utc)
 AAPL = AssetKey.parse("stock", "XNAS", "AAPL", "USD")
 BTC = AssetKey.parse("crypto", "COINBASE", "BTC", "USD")
+SYNTHETIC_AFFECTED = [
+    AssetKey.parse("crypto", "BINANCE", "BTC", "USDT"),
+    AssetKey.parse("crypto", "BINANCE", "ETH", "USDT"),
+    AssetKey.parse("crypto", "COINBASE", "BTC", "USD"),
+    AssetKey.parse("crypto", "COINBASE", "ETH", "USD"),
+    AssetKey.parse("crypto", "KRAKEN", "SOL", "USD"),
+    AssetKey.parse("stock", "XTKS", "7203", "JPY"),
+    AssetKey.parse("stock", "XNAS", "AAPL", "USD"),
+    AssetKey.parse("stock", "XNAS", "MSFT", "USD"),
+    AssetKey.parse("stock", "XNAS", "NVDA", "USD"),
+    AssetKey.parse("stock", "XNYS", "BRK.B", "USD"),
+    AssetKey.parse("stock", "XETR", "SAP", "EUR"),
+]
 OPEN_GATE = Gate(True, 0.55, 2, "test gate")
 
 
@@ -39,22 +53,44 @@ def test_fixture_ingest_to_stored_forecasts(seeded):
     r = [x for x in rows if x["asset_id"] == AAPL.asset_id and x["horizon"] == 3][0]
     assert r["horizon_unit"] == "session" and r["convention_version"] == "conv-v2"
     assert r["is_synthetic"] == 1 and r["reference_source"] == "fixture"
-    assert r["probability_up"] is None and r["probability_status"] == "not_calibrated"
+    assert r["decision_state"] == "INSUFFICIENT_DATA"
+    assert "synthetic" in r["state_reason"].lower()
+    quality = r.json("data_quality_json")
+    provenance = r.json("provenance_json")
+    assert quality["analysis_eligible"] is False
+    assert quality["freshness"] == "current" and quality["data_status"] == "synthetic"
+    assert quality["provider"] == "fixture"
+    assert provenance["synthetic"] is True and provenance["freshness"] == "current"
+    assert r["probability_up"] is None and r["probability_status"] == "not_supported"
     assert r["range_low"] < r["reference_price"] < r["range_high"]
     assert r.json("evidence_json") or r.json("counter_evidence_json")
     assert r.json("regime_json")["trend"] in {"uptrend", "downtrend", "sideways", "unknown"}
     assert r["endpoint_session"] > r["reference_session"]
 
 
+def test_all_eleven_reported_synthetic_assets_are_ineligible(repo, conn):
+    repo.add_many([AssetSpec(k.asset_class, k.venue, k.symbol, k.quote_currency) for k in SYNTHETIC_AFFECTED],
+                  approve=True)
+    ingest(conn, FixtureProvider(), SYNTHETIC_AFFECTED, FixedClock(NOW))
+    report = analyze(conn, SYNTHETIC_AFFECTED, NOW, settings())
+    rows = latest_forecasts(conn, limit=100)
+    assert report.states == {"INSUFFICIENT_DATA": 55}
+    assert len(rows) == 55
+    for row in rows:
+        assert row["decision_state"] == "INSUFFICIENT_DATA"
+        assert row["predicted_direction"] == "abstain" and row["probability_up"] is None
+        assert row["is_synthetic"] == 1
+        quality = row.json("data_quality_json")
+        assert quality["data_status"] == "synthetic" and not quality["analysis_eligible"]
+
+
 def test_states_never_strong_without_validated_gate(seeded):
     report = analyze(seeded, [AAPL], NOW, settings())
-    assert set(report.states) <= {"NO_ACTION", "HOLD"}
+    assert report.states == {"INSUFFICIENT_DATA": 5}
     assert analyze(seeded, [AAPL], NOW, settings()).existing == 5  # idempotent, no duplicates
 
 
-def test_strong_states_require_validated_gate(seeded):
-    sure = lambda c, a: [(PersistenceBaseline(), OPEN_GATE, "active")]  # noqa: E731
-
+def test_strong_states_require_validated_gate(seeded, monkeypatch):
     class Calibrated(PersistenceBaseline):
         def predict(self, ctx, n):
             p = super().predict(ctx, n)
@@ -62,17 +98,36 @@ def test_strong_states_require_validated_gate(seeded):
                               raw_score=p.raw_score, note="test")
 
     resolver = lambda c, a: [(Calibrated(), OPEN_GATE, "active")]  # noqa: E731
-    analyze(seeded, [AAPL], NOW, settings())
+    _nonsynthetic_test_history(monkeypatch, "current")
     # conv-v2: the reference must be the latest completed session, so ingest 2025-07-01 first.
     ingest(seeded, FixtureProvider(), [AAPL], FixedClock(datetime(2025, 7, 1, 23, tzinfo=timezone.utc)))
     report = analyze(seeded, [AAPL], datetime(2025, 7, 1, 23, tzinfo=timezone.utc), settings(), resolver=resolver)
     strong = [r for r in latest_forecasts(seeded) if r["research_state"].startswith("STRONG")]
-    assert strong, (report.states, report.abstained)
-    for r in strong:
+    assert strong and report.states == {"STRONG_BUY": 5}
+    for r in latest_forecasts(seeded):
+        assert r["decision_state"] == "STRONG_BUY"
         assert r["probability_status"] == "calibrated" and r["probability_up"] is not None
-        if r["research_state"] == "STRONG_SELL":
-            assert r["strong_sell_kind"] == "bearish_view"
-    del sure
+
+
+def _nonsynthetic_test_history(monkeypatch, freshness_state):
+    """Make isolated engine tests exercise historical-data paths without real-provider access."""
+    import market_intelligence.forecasts.engine as engine
+
+    original_adjusted, original_freshness = engine.adjusted_series, engine.assess_freshness
+
+    def adjusted(conn, key, provider, as_of):
+        bars, info = original_adjusted(conn, key, provider, as_of)
+        bars = [replace(b, provider="test_history", data_status="historical", is_synthetic=False,
+                        quality_flags="") for b in bars]
+        return bars, info
+
+    def freshness(conn, key, as_of, provider_order, stale_after):
+        fresh = original_freshness(conn, key, as_of, provider_order, stale_after)
+        return replace(fresh, provider="test_history", data_status="historical", is_synthetic=False,
+                       state=freshness_state)
+
+    monkeypatch.setattr(engine, "adjusted_series", adjusted)
+    monkeypatch.setattr(engine, "assess_freshness", freshness)
 
 
 def test_nothing_invents_confidence(seeded):
@@ -92,10 +147,13 @@ def test_insufficient_data_yields_no_action():
         from market_intelligence.registry import AssetRepository
         AssetRepository(conn).add(AssetSpec("stock", "XNAS", "AAPL", "USD"), approve=True)
         report = analyze(conn, [AAPL], NOW, settings())
-        assert report.states == {"NO_ACTION": 5}
+        assert report.states == {"INSUFFICIENT_DATA": 5}
         r = latest_forecasts(conn)[0]
-        assert r["predicted_direction"] == "abstain" and r["state_reason"] == "no observations available"
+        assert r["predicted_direction"] == "abstain" and "no data provider" in r["state_reason"]
+        assert r["decision_state"] == "INSUFFICIENT_DATA"
         assert r["reference_price"] is None and r["probability_up"] is None
+        assert r.json("data_quality_json")["analysis_eligible"] is False
+        assert r.json("provenance_json")["freshness"] == "unavailable"
         conn.close()
 
 
@@ -104,8 +162,136 @@ def test_stale_data_abstains(seeded):
     report = analyze(seeded, [AAPL], later, settings())
     r = latest_forecasts(seeded)[0]
     assert r["predicted_direction"] == "abstain"
-    assert "stale" in r["state_reason"]
-    assert report.states == {"NO_ACTION": 5}
+    assert "synthetic" in r["state_reason"]
+    assert report.states == {"INSUFFICIENT_DATA": 5}
+
+
+def test_stale_real_data_has_insufficient_data_decision(seeded, monkeypatch):
+    _nonsynthetic_test_history(monkeypatch, "stale")
+    later = datetime(2025, 8, 30, 23, tzinfo=timezone.utc)
+    analyze(seeded, [AAPL], later, settings())
+    row = latest_forecasts(seeded)[0]
+    assert row["decision_state"] == "INSUFFICIENT_DATA"
+    assert "stale" in row["state_reason"]
+    assert row.json("data_quality_json")["freshness"] == "stale"
+
+
+def test_synthetic_data_cannot_pass_even_a_validated_gate(seeded):
+    class Calibrated(PersistenceBaseline):
+        def predict(self, ctx, n):
+            return Prediction("up", probability_up=0.9, probability_status="calibrated", note="test")
+
+    resolver = lambda c, a: [(Calibrated(), OPEN_GATE, "active")]  # noqa: E731
+    analyze(seeded, [AAPL], NOW, settings(), resolver=resolver)
+    rows = latest_forecasts(seeded, AAPL.asset_id)
+    assert rows and all(r["decision_state"] == "INSUFFICIENT_DATA" for r in rows)
+    assert all(r["predicted_direction"] == "abstain" and r["probability_up"] is None for r in rows)
+
+
+def test_synthetic_earlier_bar_is_not_hidden_by_real_reference_bar(seeded, monkeypatch):
+    import market_intelligence.forecasts.engine as engine
+
+    original_adjusted = engine.adjusted_series
+    original_freshness = engine.assess_freshness
+
+    def adjusted(conn, key, provider, as_of):
+        bars, info = original_adjusted(conn, key, provider, as_of)
+        bars = [replace(b, provider="test_history", data_status="historical", is_synthetic=False,
+                        quality_flags="") for b in bars]
+        bars[0] = replace(bars[0], is_synthetic=True, data_status="synthetic")
+        return bars, info
+
+    def freshness(conn, key, as_of, provider_order, stale_after):
+        return replace(original_freshness(conn, key, as_of, provider_order, stale_after),
+                       provider="test_history", data_status="historical", is_synthetic=False, state="current")
+
+    monkeypatch.setattr(engine, "adjusted_series", adjusted)
+    monkeypatch.setattr(engine, "assess_freshness", freshness)
+    analyze(seeded, [AAPL], NOW, settings())
+    row = latest_forecasts(seeded, AAPL.asset_id)[0]
+    assert row["decision_state"] == "INSUFFICIENT_DATA"
+    assert row["is_synthetic"] == 1
+    assert row.json("provenance_json")["synthetic"] is True
+    assert "synthetic" in row["state_reason"]
+
+
+@pytest.mark.parametrize(("freshness_state", "reason"), [
+    ("incomplete", "critically incomplete"),
+    ("unavailable", "data unavailable"),
+])
+def test_unsafe_freshness_states_are_visible_insufficient_data(seeded, monkeypatch, freshness_state, reason):
+    _nonsynthetic_test_history(monkeypatch, freshness_state)
+    analyze(seeded, [AAPL], NOW, settings())
+    row = latest_forecasts(seeded, AAPL.asset_id)[0]
+    assert row["decision_state"] == "INSUFFICIENT_DATA"
+    assert row["predicted_direction"] == "abstain" and row["probability_up"] is None
+    assert reason in row["state_reason"]
+    assert row.json("data_quality_json")["analysis_eligible"] is False
+
+
+def test_unverified_calendar_is_visible_insufficient_data(seeded, monkeypatch):
+    import market_intelligence.forecasts.engine as engine
+
+    original_adjusted, original_freshness = engine.adjusted_series, engine.assess_freshness
+
+    def adjusted(conn, key, provider, as_of):
+        bars, info = original_adjusted(conn, key, provider, as_of)
+        return [replace(b, provider="test_history", data_status="historical", is_synthetic=False,
+                        quality_flags="") for b in bars], info
+
+    def freshness(conn, key, as_of, provider_order, stale_after):
+        return replace(original_freshness(conn, key, as_of, provider_order, stale_after),
+                       provider="test_history", data_status="historical", is_synthetic=False,
+                       state="current", unverified_days=1)
+
+    monkeypatch.setattr(engine, "adjusted_series", adjusted)
+    monkeypatch.setattr(engine, "assess_freshness", freshness)
+    analyze(seeded, [AAPL], NOW, settings())
+    row = latest_forecasts(seeded, AAPL.asset_id)[0]
+    assert row["decision_state"] == "INSUFFICIENT_DATA"
+    assert "calendar unverified" in row["state_reason"]
+
+
+def test_critical_feature_missing_is_visible_insufficient_data(seeded, monkeypatch):
+    import market_intelligence.forecasts.engine as engine
+
+    original_adjusted, original_freshness, original_table = (
+        engine.adjusted_series, engine.assess_freshness, engine.feature_table)
+
+    def adjusted(conn, key, provider, as_of):
+        bars, info = original_adjusted(conn, key, provider, as_of)
+        return [replace(b, provider="test_history", data_status="historical", is_synthetic=False,
+                        quality_flags="") for b in bars], info
+
+    def freshness(conn, key, as_of, provider_order, stale_after):
+        return replace(original_freshness(conn, key, as_of, provider_order, stale_after),
+                       provider="test_history", data_status="historical", is_synthetic=False, state="current")
+
+    def table(bars, ppy):
+        rows = original_table(bars, ppy)
+        rows[-1]["sma20_50_ratio"] = None
+        return rows
+
+    monkeypatch.setattr(engine, "adjusted_series", adjusted)
+    monkeypatch.setattr(engine, "assess_freshness", freshness)
+    monkeypatch.setattr(engine, "feature_table", table)
+    analyze(seeded, [AAPL], NOW, settings())
+    row = latest_forecasts(seeded, AAPL.asset_id)[0]
+    assert row["decision_state"] == "INSUFFICIENT_DATA"
+    assert "critical features missing: sma20_50_ratio" in row["state_reason"]
+
+
+def test_forecast_runs_store_connected_technical_and_quantitative_research(seeded, monkeypatch):
+    _nonsynthetic_test_history(monkeypatch, "current")
+    analyze(seeded, [AAPL], NOW, settings())
+    modules = {r["module"] for r in seeded.execute(
+        "SELECT DISTINCT module FROM research_notes WHERE asset_id=?", (AAPL.asset_id,))}
+    assert modules == {"technical", "quantitative"}
+    row = latest_forecasts(seeded, AAPL.asset_id)[0]
+    assert any("[quantitative context]" in e for e in row.json("evidence_json") + row.json("counter_evidence_json"))
+    assessments = row.json("regime_json")["research_assessments"]
+    assert {item["module"] for item in assessments} == {"technical", "quantitative"}
+    assert all(item["status"] == "ok" for item in assessments)
 
 
 def test_forecasts_are_immutable_and_revisions_are_linked(seeded):

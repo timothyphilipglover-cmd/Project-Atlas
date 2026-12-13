@@ -1000,3 +1000,59 @@ each). The target M4 Pro was not available for measurement.
   Atlas.
 - The app is signed ad hoc. Gatekeeper may ask once; notarisation needs a developer account.
 - The directive's tables were flattened when converted to `info/ATLAS_DIRECTIVE.md`.
+
+---
+
+## Analysis and decision integrity (2026-12-13; isolated implementation worktree)
+
+Implemented on `timothyphilipglover-cmd-atlas-analysis-engine`, based on `1abec16`
+(`feature/atlas-directive`). No normal Atlas database was opened or modified. Existing
+migrations remain unchanged; migration `0014_decision_state` adds a user-facing forecast
+decision without rewriting historical rows (`LEGACY` preserves unknown historical
+eligibility).
+
+- Forecasts now store `INSUFFICIENT_DATA` as the decision when inputs are missing,
+  synthetic anywhere in the analyzed series, stale, critically incomplete, calendar
+  unverified, mismatched with the latest completed session, critically feature-incomplete,
+  or flagged for an outlier. They abstain, suppress calibrated probabilities, and retain a
+  precise reason plus provider, freshness, status, and provenance. Fixture/synthetic
+  observations remain available for demonstration and evaluation experiments, but cannot
+  produce real-analysis alerts or rank as opportunities.
+- Forecast reports and dashboard pages surface the decision state, source, freshness,
+  analysis time and reason. Overview counts insufficient data explicitly; opportunities
+  exclude legacy and ineligible rows, and display a transparent six-component relative
+  ranking (not a probability or confidence score). Service status checks the actual
+  OS-level service lock separately from pause state and reports LaunchAgent installation.
+- Technical feature groups are included in decisions and the dashboard exposes the
+  technical/quantitative module assessments. Quantitative disagreement can veto a signal
+  but is not counted as independent support. Research and feature annualisation and
+  peer groups use instrument type and venue calendars; cash stock/ETF, crypto spot/perps,
+  and HLXYZ equity/ETF perps remain distinct.
+- Walk-forward evaluation, purging, validation-only calibration, held-out tests and manual
+  model approval remain in place. Promotion additionally requires a validated, eligible,
+  point-in-time-suitable, nonsynthetic dataset. No model was promoted.
+- User guide updated at `docs/atlas.md`.
+
+### Verification
+- Focused analysis/migration/research/evaluation/service/UI suites passed after the final
+  data-eligibility changes.
+- Full suite: `.venv/bin/python -m pytest -o addopts='' -q` → **461 passed in 27.44s**.
+- The eleven previously reported synthetic instruments were checked together in an isolated
+  test database: 55 forecasts (11 × 5 horizons), all `INSUFFICIENT_DATA`, abstaining, with
+  no probabilities and synthetic provenance retained.
+- Native UI build: `macos/build-app.sh` succeeded. The local Xcode tools emitted linker
+  warnings that the x86_64 compatibility-pack archive lacks that architecture; the
+  universal app was nevertheless produced. No install or app launch was performed.
+
+### Remaining limitations and operation
+- No model currently qualifies for promotion and the data providers/coverage/terms are not
+  sufficient to claim comprehensive real-market stock or cash-crypto coverage. Fixtures
+  are synthetic demos only; do not infer real signals from them.
+- Calendar availability is venue-specific and unverified periods intentionally abstain.
+- On a configured and permitted dataset, run `bin/atlas analyze`, then
+  `bin/atlas evaluate run --class stock --horizon 1 --validated` and/or
+  `bin/atlas evaluate run --class crypto --horizon 1 --validated`. Inspect
+  `bin/atlas evaluate results` and `bin/atlas models list`; `bin/atlas models promote`
+  without `--approve` is a dry run. Promotion requires that the existing stored metrics,
+  dataset checks, and explicit human approval all pass. No automatic promotion or execution
+  path was added.

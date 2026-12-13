@@ -74,9 +74,8 @@ def test_ai_output_schema():
 
 def test_technical_module_on_fixture(seeded):
     ev = technical(seeded, AAPL, NOW, 3, ("fixture",))
-    assert ev.status == "ok" and ev.direction in ("bullish", "bearish", "neutral")
+    assert ev.status == "insufficient" and "demonstration only" in ev.note
     assert ev.provenance["synthetic"] is True
-    assert any("[" in e for e in ev.evidence + ev.counter_evidence)
 
 
 def test_modules_report_insufficient_instead_of_guessing(repo, conn):
@@ -90,7 +89,7 @@ def test_news_and_market_context_are_honest(seeded):
     n = news_event(seeded, AAPL, NOW, 1, ("fixture",))
     assert n.status == "unavailable" and "no verified" in n.note
     ctx = MODULE_FUNCS["market_context"](seeded, AAPL, NOW, 1, ("fixture",))
-    assert ctx.status == "ok"  # MSFT is a peer
+    assert ctx.status == "insufficient"
     solo = MODULE_FUNCS["market_context"](seeded, AAPL, NOW, 1, ("fixture",))
     seeded.execute("UPDATE assets SET status='removed', removed_at='2025-06-30T00:00:00+00:00'"
                    " WHERE asset_id=?", (MSFT.asset_id,))
@@ -110,7 +109,7 @@ def test_historical_research_ignores_everything_recorded_after_as_of(repo, conn,
     known = len(load_series(conn, AAPL.asset_id, "fixture"))
     before = {n.module: n.to_payload() for n in run_modules(conn, [AAPL], past, 3)}
     assert before["technical"]["provenance"]["bars"] == str(known)
-    assert before["market_context"]["status"] == "ok"  # MSFT is a peer
+    assert before["market_context"]["status"] == "insufficient"  # fixture peers are not genuine evidence
     assert before["trader_pattern"]["status"] == "unavailable"
 
     ingest(conn, FixtureProvider(), [AAPL, MSFT], FixedClock(NOW))  # three more months, own and peer

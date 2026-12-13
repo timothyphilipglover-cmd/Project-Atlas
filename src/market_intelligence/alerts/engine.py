@@ -228,24 +228,30 @@ def send_test(conn: sqlite3.Connection, notifier, now: datetime) -> dict:
 def evaluate(conn: sqlite3.Connection, cfg: AlertConfig, notifier, now: datetime) -> dict:
     """Returns counts; never raises for delivery problems."""
     out = {"evaluated": 0, "queued": 0, "suppressed": 0, "invalidations": 0, "disabled": 0,
-           "permission_errors": 0, "muted": 0, "stale": 0}
+           "permission_errors": 0, "muted": 0, "stale": 0, "invalid_data": 0}
     if not alerts_enabled(conn, cfg):
         out["disabled"] = 1
         return out
     quiet = in_quiet_hours(now, cfg.quiet_start, cfg.quiet_end)
     muted = muted_assets(conn)
     for f in latest_forecasts(conn, role="active", limit=500):
-        state = f["research_state"]
+        decision = f["decision_state"] if "decision_state" in f.keys() else "LEGACY"
+        state = f["research_state"] if decision == "LEGACY" else decision
         if state == "NO_ACTION" or (state == "HOLD" and not cfg.notify_hold):
             continue
         if state not in ALERTABLE and not (state == "HOLD" and cfg.notify_hold):
+            continue
+        provenance = f.json("provenance_json") or {}
+        if (state == "INSUFFICIENT_DATA" or f["is_synthetic"] or provenance.get("synthetic", False)):
+            out["invalid_data"] += 1
             continue
         if f["asset_id"] in muted:
             out["muted"] += 1
             continue
         quality = f.json("data_quality_json") or {}
         deadline = f["evaluation_deadline"]
-        if quality.get("freshness") in STALE_FRESHNESS or (deadline and datetime.fromisoformat(deadline) <= now):
+        if (quality.get("freshness") in STALE_FRESHNESS
+                or (deadline and datetime.fromisoformat(deadline) <= now)):
             out["stale"] += 1
             continue  # never alert from stale data or an expired forecast
         out["evaluated"] += 1

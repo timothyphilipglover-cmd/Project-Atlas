@@ -16,6 +16,7 @@ from statistics import median
 
 from ..analysis.context import group_signals
 from ..analysis.features import feature_table, snapshot
+from ..analysis.instruments import instrument_type_for, peer_group, periods_per_year
 from ..calendars import calendar_for
 from ..clock import utc_iso
 from ..data.store import load_series, preferred_provider
@@ -32,13 +33,16 @@ def _series(conn, key, provider_order, as_of: datetime):
     return provider, load_series(conn, key.asset_id, provider, available_at=as_of)
 
 
-def technical(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
-    provider, bars = _series(conn, key, provider_order, as_of)
+def technical(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order, series=None) -> Evidence:
+    provider, bars = _provided_series(conn, key, provider_order, as_of, series)
     base = dict(module="technical", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
                 provenance={"provider": provider, "bars": len(bars), "synthetic": any(b.is_synthetic for b in bars)})
+    if any(b.is_synthetic or b.data_status == "synthetic" for b in bars):
+        return Evidence(status="insufficient", note="synthetic data is for demonstration only", **base)
     if len(bars) < 60:
         return Evidence(status="insufficient", note=f"{len(bars)} bars; need 60", **base)
-    table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
+    itype = instrument_type_for(conn, key)
+    table = feature_table(bars, periods_per_year(key.asset_class, key.venue, itype))
     snap = snapshot(bars, table, len(bars) - 1)
     signals = group_signals(snap)
     bullish = [s for s in signals if s.direction == "bullish"]
@@ -52,10 +56,13 @@ def technical(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order
         **base)
 
 
-def quantitative(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
-    provider, bars = _series(conn, key, provider_order, as_of)
+def quantitative(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order, series=None) -> Evidence:
+    provider, bars = _provided_series(conn, key, provider_order, as_of, series)
     base = dict(module="quantitative", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
-                provenance={"provider": provider, "bars": len(bars)})
+                provenance={"provider": provider, "bars": len(bars),
+                            "synthetic": any(b.is_synthetic for b in bars)})
+    if any(b.is_synthetic or b.data_status == "synthetic" for b in bars):
+        return Evidence(status="insufficient", note="synthetic data is for demonstration only", **base)
     if len(bars) < 120:
         return Evidence(status="insufficient", note=f"{len(bars)} bars; need 120", **base)
     closes = [b.close for b in bars]
@@ -74,22 +81,35 @@ def quantitative(conn, key: AssetKey, as_of: datetime, horizon: int, provider_or
         **base)
 
 
+def _provided_series(conn, key, provider_order, as_of, series):
+    if series is None:
+        return _series(conn, key, provider_order, as_of)
+    return (series[0].provider if series else None), series
+
+
 def market_context(conn, key: AssetKey, as_of: datetime, horizon: int, provider_order) -> Evidence:
     base = dict(module="market_context", asset_id=key.asset_id, as_of=as_of, horizon=horizon,
-                provenance={"peers": "same asset class, current active watchlist; bars known at as_of"})
-    peers = [AssetKey.from_id(r[0]) for r in conn.execute(
-        "SELECT asset_id FROM assets WHERE status='active' AND asset_class=? AND asset_id<>?",
-        (key.asset_class, key.asset_id))]
+                provenance={"peers": "same instrument type, current active watchlist; bars known at as_of"})
+    own_group = peer_group(key.asset_class, instrument_type_for(conn, key))
+    peers = []
+    for row in conn.execute(
+        "SELECT asset_id, asset_class, instrument_type FROM assets WHERE status='active' AND asset_id<>?",
+        (key.asset_id,),
+    ):
+        if peer_group(row["asset_class"], row["instrument_type"]) == own_group:
+            peers.append(AssetKey.from_id(row["asset_id"]))
 
     def ret20(k):
         _, bars = _series(conn, k, provider_order, as_of)
+        if any(b.is_synthetic or b.data_status == "synthetic" for b in bars):
+            return None
         return bars[-1].close / bars[-21].close - 1 if len(bars) >= 21 else None
 
     if not peers:
-        return Evidence(status="insufficient", note="no peer data in the same asset class", **base)
+        return Evidence(status="insufficient", note="no peer data in the same instrument group", **base)
     own_r = ret20(key)
     if own_r is None:
-        return Evidence(status="insufficient", note="asset lacks 20-session history at as_of", **base)
+        return Evidence(status="insufficient", note="asset lacks eligible real 20-session history at as_of", **base)
     rets = {p.asset_id: r for p in peers if (r := ret20(p)) is not None}
     if not rets:
         return Evidence(status="insufficient", note="peers lack 20-session history", **base)
@@ -135,7 +155,7 @@ MODULE_FUNCS = {
 
 
 def run_modules(conn, keys, as_of: datetime, horizon: int, modules=DEFAULT_MODULES,
-                provider_order=("fixture",)) -> list[Evidence]:
+                provider_order=("fixture",), series_by_asset: dict | None = None) -> list[Evidence]:
     out = []
     for key in keys:
         for name in modules:
@@ -143,7 +163,11 @@ def run_modules(conn, keys, as_of: datetime, horizon: int, modules=DEFAULT_MODUL
             if fn is None:
                 continue
             try:
-                out.append(fn(conn, key, as_of, horizon, provider_order))
+                if name in ("technical", "quantitative") and series_by_asset is not None:
+                    out.append(fn(conn, key, as_of, horizon, provider_order,
+                                  series=series_by_asset.get(key.asset_id, [])))
+                else:
+                    out.append(fn(conn, key, as_of, horizon, provider_order))
             except Exception as exc:  # a module must never stop the others
                 out.append(Evidence(module=name, asset_id=key.asset_id, as_of=as_of, horizon=horizon,
                                     status="unavailable", note=f"module error: {type(exc).__name__}"))

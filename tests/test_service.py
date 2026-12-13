@@ -59,7 +59,7 @@ def service(conn, clock, notifier=None, config=None, reduce=lambda c: (False, ""
 
 
 def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of="2025-06-30T23:00:00+00:00",
-                    deadline="2025-07-08T20:00:00+00:00", prob_status="calibrated"):
+                    deadline="2025-07-08T20:00:00+00:00", prob_status="calibrated", synthetic=False):
     f = conn.execute("SELECT * FROM observations WHERE asset_id=? ORDER BY session_date DESC LIMIT 1",
                      (AAPL.asset_id,)).fetchone()
     rec = {
@@ -70,10 +70,12 @@ def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of
         "convention_version": "conv-v1", "neutral_band": 0.0, "model_id": "test", "model_version": "1",
         "model_role": "active", "feature_version": "f", "predicted_direction": "up",
         "probability_up": 0.7 if prob_status == "calibrated" else None, "probability_status": prob_status,
-        "research_state": state,
+        "research_state": state, "decision_state": state,
         "state_reason": "validated gate", "features_json": {}, "evidence_json": ["trend +"],
-        "counter_evidence_json": [], "regime_json": {}, "data_quality_json": {"freshness": "current"},
-        "invalidation_json": [], "provenance_json": {}, "is_synthetic": 1,
+        "counter_evidence_json": [], "regime_json": {},
+        "data_quality_json": {"freshness": "current", "data_status": "historical"},
+        "invalidation_json": [], "provenance_json": {"synthetic": synthetic},
+        "is_synthetic": int(synthetic),
     }
     if forecast_id:
         rec["forecast_id"] = forecast_id
@@ -207,7 +209,7 @@ def test_strong_state_alerts_once_and_deduplicates(seeded):
     title, body = notifier.sent[0]
     # User-facing state is BUY (STRONG_BUY is the internal classification).
     assert title == "Atlas — BUY AAPL" and "STRONG" not in title
-    assert "Research / simulation only" in body and "SYNTHETIC" in body
+    assert "Research / simulation only" in body and "SYNTHETIC" not in body
     assert "p(up) 0.70 calibrated" in body and "ref " in body and "2 sessions" in body
     again = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
     assert again["queued"] == 0 and again["suppressed"] >= 1
@@ -236,6 +238,14 @@ def test_no_action_and_hold_never_alert(seeded):
     cfg = AlertConfig(enabled=True, notify_hold=False, quiet_start="00:00", quiet_end="00:01")
     out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
     assert out["queued"] == 0 and notifier.sent == []
+
+
+def test_synthetic_forecasts_never_alert(seeded):
+    strong_forecast(seeded, synthetic=True)
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
+    out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert out["queued"] == 0 and out["invalid_data"] == 1 and notifier.sent == []
 
 
 def test_quiet_hours_suppress_delivery(seeded):
@@ -335,12 +345,19 @@ def test_quiet_hours_helper():
 
 # --- health and LaunchAgent ----------------------------------------------------
 
-def test_health_snapshot(seeded):
-    snap = health.snapshot(seeded, __import__("pathlib").Path("/tmp"), Config.defaults())
-    for key in ("last_tick", "paused", "providers", "queues", "counts", "resources", "alerts_enabled"):
+def test_health_snapshot(seeded, tmp_path):
+    snap = health.snapshot(seeded, tmp_path, Config.defaults())
+    for key in ("last_tick", "paused", "running", "launchagent", "providers", "queues", "counts",
+                "resources", "alerts_enabled"):
         assert key in snap
+    assert snap["running"] is False
     assert snap["counts"]["assets_active"] == 1
     assert "rss_mb" in snap["resources"]
+    lock = ServiceLock(tmp_path / "service.lock").acquire()
+    try:
+        assert health.snapshot(seeded, tmp_path, Config.defaults())["running"] is True
+    finally:
+        lock.release()
 
 
 def test_reduce_workload_rules():

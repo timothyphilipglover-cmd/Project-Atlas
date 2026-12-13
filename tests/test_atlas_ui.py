@@ -103,8 +103,31 @@ def test_overview_states_the_default_and_never_invents_opportunities(dash):
     latest = [f for f in __import__("market_intelligence.forecasts.store", fromlist=["x"]).latest_forecasts(conn)
               if f["research_state"].startswith("STRONG")]
     if not latest:
-        assert "No validated BUY or SELL research signal" in html
+        assert "No instruments currently have eligible real, fresh, complete research data" in html
+        assert "INSUFFICIENT DATA" in html
+        assert "No instruments currently have eligible real, fresh, complete research data" in html
     assert "System health" in html and "Personal watchlist" in html and "Atlas discovered" in html
+
+
+def test_settings_reports_actual_service_lock_status(dash):
+    d, conn = dash
+    html = d._service_html(conn)
+    assert "not running" in html
+    lock = __import__("market_intelligence.service.health", fromlist=["ServiceLock"]).ServiceLock(
+        d.data_dir / "service.lock").acquire()
+    try:
+        running_html = d._service_html(conn)
+        assert "not running;" not in running_html and "running;" in running_html
+    finally:
+        lock.release()
+
+
+def test_asset_page_exposes_data_status_and_integrated_research(dash):
+    d, conn = dash
+    html = d.asset(conn, AAPL.asset_id)
+    assert "INSUFFICIENT DATA" in html
+    assert "fixture" in html and "synthetic" in html.lower()
+    assert "Integrated technical and quantitative research" in html
 
 
 def test_markets_groups_search_and_filters(dash):

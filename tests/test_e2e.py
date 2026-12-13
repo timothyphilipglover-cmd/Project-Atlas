@@ -54,8 +54,15 @@ def simulated_strong(conn, base):
     rec = {k: base[k] for k in base.keys()}
     for col in [c for c in rec if c.endswith("_json")]:
         rec[col] = json.loads(rec[col]) if isinstance(rec[col], str) and rec[col] else rec[col]
+    # This is an isolated test-only transformation of the simulated record, not
+    # real market provenance. Production ingestion never performs this conversion.
+    rec["is_synthetic"] = 0
+    rec["provenance_json"].update(synthetic=False, data_status="historical", test_only=True)
+    rec["data_quality_json"].update(
+        freshness="current", data_status="historical", analysis_eligible=True, test_only=True)
     later = "2025-06-21T00:00:00+00:00"  # a later gate decision, before the next bar
-    rec.update(as_of=later, created_at=later, model_id="simulated-gate", model_version="e2e", research_state="STRONG_BUY",
+    rec.update(as_of=later, created_at=later, model_id="simulated-gate", model_version="e2e",
+               research_state="STRONG_BUY", decision_state="STRONG_BUY",
                predicted_direction="up", probability_up=0.71, probability_status="calibrated",
                state_reason="simulated validated gate (test only)")
     from market_intelligence.forecasts.store import forecast_id
@@ -105,10 +112,10 @@ def test_full_research_flow(conn, tmp_path):
     # 6. later data arrives; outcomes resolve on exact endpoints and are immutable
     ingest(conn, FixtureProvider(), KEYS, FixedClock(T1), sleep=lambda s: None)
     out = resolve_due(conn, T1)
-    # 16 records: 15 analysis + 1 simulated. Planted fixture gaps may leave an endpoint
-    # missing; that is reported as `missing`, never filled in.
-    assert out.resolved + out.missing + out.invalidated == 16 and not out.errors
-    assert out.resolved >= 12
+    # Fifteen synthetic analyses are not scored; the explicit test-only historical
+    # simulated forecast follows the normal endpoint-scoring path.
+    assert out.resolved + out.missing + out.invalidated + out.abstained == 16 and not out.errors
+    assert out.resolved == 1 and out.abstained == 15
     oid = conn.execute("SELECT forecast_id FROM forecast_outcomes LIMIT 1").fetchone()[0]
     with pytest.raises(sqlite3.DatabaseError, match="immutable"):
         conn.execute("UPDATE forecast_outcomes SET status='missing' WHERE forecast_id=?", (oid,))

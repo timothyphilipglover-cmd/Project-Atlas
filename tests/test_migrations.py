@@ -117,13 +117,14 @@ def test_asset_events_append_only(conn):
         conn.execute("DELETE FROM asset_events")
 
 
-def _forecast_row(conn, fid):
+def _forecast_row(conn, fid, **over):
     cols = dict(forecast_id=fid, asset_id="stock:XNAS:AAPL:USD", asset_class="stock", horizon=1,
                 horizon_unit="session", created_at="t", as_of=fid, convention_version="c", neutral_band=0.0,
                 model_id="m", model_version="1", feature_version="f", predicted_direction="up",
                 probability_status="not_calibrated", research_state="NO_ACTION", state_reason="r",
                 features_json="{}", evidence_json="[]", counter_evidence_json="[]", regime_json="{}",
                 data_quality_json="{}", invalidation_json="[]", provenance_json="{}", is_synthetic=1)
+    cols.update(over)
     conn.execute(f"INSERT INTO forecasts ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                  tuple(cols.values()))
 
@@ -158,4 +159,29 @@ def test_expired_outcome_migration_keeps_rows_and_immutability(db_path, tmp_path
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("INSERT INTO forecast_outcomes (forecast_id, status, evaluated_at) VALUES ('f9','expired','t')")
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+
+def test_decision_state_migration_preserves_existing_forecasts(db_path, tmp_path):
+    """0014 adds data eligibility without rewriting immutable historical decisions."""
+    import shutil
+
+    mig = tmp_path / "before_0014"
+    mig.mkdir()
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if f.name[:4] < "0014":
+            shutil.copy(f, mig / f.name)
+    conn = connect(db_path)
+    MigrationRunner(conn, mig).migrate()
+    _insert(conn)
+    _forecast_row(conn, "historical")
+    before = dict(conn.execute("SELECT * FROM forecasts WHERE forecast_id='historical'").fetchone())
+
+    assert MigrationRunner(conn, MIGRATIONS_DIR).migrate() == ["0014"]
+    after = dict(conn.execute("SELECT * FROM forecasts WHERE forecast_id='historical'").fetchone())
+    assert after["state_reason"] == before["state_reason"] == "r"
+    assert after["research_state"] == before["research_state"] == "NO_ACTION"
+    assert after["decision_state"] == "LEGACY"
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        _forecast_row(conn, "new", decision_state="PROMOTED")
     conn.close()

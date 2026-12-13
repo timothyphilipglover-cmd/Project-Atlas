@@ -180,6 +180,17 @@ def promotion_review(conn, model_id: str, version: str) -> dict:
                      f"not {model_id}@{version}")
     if (run["asset_class"], run["horizon"]) != scope:
         fails.append(f"evaluation run {run_id} covers {run['asset_class']}/h{run['horizon']}, not the model's scope")
+    manifest = json.loads(run["manifest_json"] or "{}")
+    dataset = manifest.get("dataset") or {}
+    if dataset.get("validated") is not True:
+        fails.append(f"evaluation run {run_id} did not use a validated dataset")
+    if dataset.get("eligible") is not True:
+        fails.append(f"evaluation run {run_id} dataset was not eligible for validated evaluation")
+    if dataset.get("point_in_time") is not True:
+        fails.append(f"evaluation run {run_id} dataset is not point-in-time suitable")
+    series = dataset.get("series") or []
+    if not series or any(s.get("data_status") == "synthetic" for s in series):
+        fails.append(f"evaluation run {run_id} contains synthetic or missing dataset series")
     review["criteria"] = json.loads(run["criteria_json"])
     if not run["metrics_json"]:
         fails.append(f"evaluation run {run_id} stored no metrics (created before metrics were stored); re-run it")

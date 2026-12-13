@@ -15,12 +15,15 @@ from typing import Callable
 from .. import __version__
 from ..analysis.context import group_signals, regimes, split_evidence
 from ..analysis.features import FEATURE_VERSION, feature_table, snapshot
+from ..analysis.instruments import instrument_type_for, peer_group, periods_per_year
 from ..calendars import CalendarUnknown, calendar_for, calendar_version
 from ..clock import utc_iso
 from ..data.corporate_actions import adjusted_series
 from ..data.store import assess_freshness, preferred_provider
 from ..db.connection import write_transaction
 from ..registry import AssetKey
+from ..research.base import Evidence
+from ..research.modules import run_modules, store_notes
 from .candidates import record_candidates
 from .conventions import CONVENTION_VERSION, endpoint_session, horizon_unit, label
 from .decision import Gate, decide
@@ -110,20 +113,22 @@ def analyze(
     # Load as-of series once; compute class context (relative strength). Stocks on an
     # unadjusted series are back-adjusted from their recorded corporate actions; the
     # derived-series info is kept beside the tuple, which callers do not change.
-    series, series_info = {}, {}
+    series, series_info, peer_groups = {}, {}, {}
     for key in keys:
+        itype = instrument_type_for(conn, key)
+        peer_groups[key.asset_id] = peer_group(key.asset_class, itype)
         provider = preferred_provider(conn, key.asset_id, settings.provider_order)
         if provider:
             bars, info = adjusted_series(conn, key, provider, as_of)
             series_info[key.asset_id] = info
         else:
             bars = []
-        ppy = 252 if key.asset_class == "stock" else 365
+        ppy = periods_per_year(key.asset_class, key.venue, itype)
         series[key.asset_id] = (key, provider, bars, feature_table(bars, ppy))
     roc_by_class: dict[str, list] = {}
     for key, _, bars, table in series.values():
         if table and table[-1]["roc20"] is not None:
-            roc_by_class.setdefault(key.asset_class, []).append((key.asset_id, table[-1]["roc20"]))
+            roc_by_class.setdefault(peer_groups[key.asset_id], []).append((key.asset_id, table[-1]["roc20"]))
 
     models_used = set()
     with write_transaction(conn):
@@ -134,7 +139,7 @@ def analyze(
              __version__, "multiple", "-", len(keys)))
         screened = []
         for key, provider, bars, table in series.values():
-            peers = [r for a, r in roc_by_class.get(key.asset_class, []) if a != key.asset_id]
+            peers = [r for a, r in roc_by_class.get(peer_groups[key.asset_id], []) if a != key.asset_id]
             rs20 = None
             if peers and table and table[-1]["roc20"] is not None:
                 rs20 = table[-1]["roc20"] - median(peers)
@@ -146,12 +151,17 @@ def analyze(
                     rec = _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, model, gate,
                                            role, h, as_of, settings, key.asset_id in positions,
                                            series_info.get(key.asset_id))
+                    notes = rec.pop("_research_notes", [])
+                    if role == "active":
+                        if notes:
+                            store_notes(conn, run_id, notes, as_of)
                     if insert_forecast(conn, rec):
                         report.created += 1
                     else:
                         report.existing += 1
                     if role == "active":
-                        report.states[rec["research_state"]] = report.states.get(rec["research_state"], 0) + 1
+                        decision = rec["decision_state"]
+                        report.states[decision] = report.states.get(decision, 0) + 1
                         if rec["predicted_direction"] == "abstain" and key.asset_id not in report.abstained:
                             report.abstained.append(key.asset_id)
             reasons = _screen(table, settings)
@@ -210,17 +220,30 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
     }
     quality = {"freshness": fresh.state, "data_status": fresh.data_status, "sessions_behind": fresh.sessions_behind,
                "missing_recent": [str(d) for d in fresh.missing_recent[-10:]], "calendar": fresh.calendar,
-               "calendar_note": fresh.calendar_note, "provider": provider}
+               "calendar_note": fresh.calendar_note, "unverified_days": fresh.unverified_days,
+               "provider": provider, "analysis_eligible": False}
     series_rec = series_provenance(series_info, provider)
     if not bars:
+        reason = (f"no observations available from {provider} as of {utc_iso(as_of)}"
+                  if provider else f"no data provider has observations for this instrument as of {utc_iso(as_of)}")
+        quality["eligibility_reason"] = reason
         return {**base, "predicted_direction": "abstain", "probability_status": "not_supported",
-                "research_state": "NO_ACTION", "state_reason": "no observations available",
+                "research_state": "NO_ACTION", "state_reason": reason,
+                "decision_state": "INSUFFICIENT_DATA",
                 "features_json": {}, "evidence_json": [], "counter_evidence_json": [], "regime_json": {},
                 "data_quality_json": quality, "invalidation_json": [],
-                "provenance_json": {"provider": provider, "synthetic": False, **series_rec}, "is_synthetic": 0}
+                "provenance_json": {"provider": provider, "synthetic": False,
+                                    "data_status": fresh.data_status, "freshness": fresh.state,
+                                    "reference_observed_at": None, **series_rec}, "is_synthetic": 0}
 
     snap = snapshot(bars, table, len(bars) - 1)
     ref = bars[-1]
+    statuses = sorted({b.data_status for b in bars})
+    series_data_status = statuses[0] if len(statuses) == 1 else "mixed"
+    synthetic_series = any(b.is_synthetic or b.data_status == "synthetic" for b in bars)
+    quality["data_status"] = fresh.data_status
+    quality["series_data_status"] = series_data_status
+    quality["synthetic"] = synthetic_series
     ctx = SeriesContext(bars, table, cal, settings.band, key.asset_class, {"rs20": rs20, "snapshot": snap})
     pred = model.predict(ctx, h)
     signals = group_signals(snap, rs20)
@@ -231,22 +254,36 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
         endpoint, calendar_problem = endpoint_session(cal, expected, h), ""
     except CalendarUnknown as exc:
         endpoint, calendar_problem = None, f"calendar cannot establish the endpoint ({exc})"
-    quality_ok, why = True, ""
-    if calendar_problem:
-        quality_ok, why = False, calendar_problem
-    elif fresh.state in ("stale", "unavailable"):
-        quality_ok, why = False, f"data {fresh.state} ({fresh.sessions_behind} sessions behind)"
-    elif ref.session_date != expected:
-        quality_ok, why = False, (f"reference bar {ref.session_date} is not the latest completed session "
-                                  f"{expected}; forecasting from it would shorten the horizon")
-    elif snap.critical_missing:
-        quality_ok, why = False, f"critical features missing: {', '.join(snap.critical_missing)}"
-    elif "outlier_return" in ref.quality_flags:
-        quality_ok, why = False, "reference bar flagged as outlier"
-    # Abstain (never guess) when critical inputs are missing, stale or suspect.
+    quality_ok, why = _data_eligibility(fresh, bars, ref, expected, snap, calendar_problem)
+    quality["analysis_eligible"] = quality_ok
+    quality["eligibility_reason"] = why or "eligible real data"
     effective = pred if quality_ok else Prediction("abstain", note=why)
     pred_dir = effective.direction
-    dec = decide(effective, len(evidence), len(counter), quality_ok, why, gate, has_position)
+    research_notes = run_modules(
+        conn, [key], as_of, h, modules=("technical", "quantitative"),
+        provider_order=settings.provider_order, series_by_asset={key.asset_id: bars},
+    )
+    if not quality_ok:
+        research_notes = [
+            Evidence(note.module, note.asset_id, as_of, h, "insufficient", direction="unknown",
+                    provenance=note.provenance, note=why)
+            for note in research_notes
+        ]
+    quantitative = next((note for note in research_notes if note.module == "quantitative"), None)
+    technical_supporting, technical_opposing = len(evidence), len(counter)
+    quantitative_conflict = False
+    if quality_ok and quantitative and quantitative.status == "ok" and quantitative.direction in ("bullish", "bearish"):
+        direction = {"bullish": "up", "bearish": "down"}[quantitative.direction]
+        detail = "; ".join(quantitative.evidence) or quantitative.direction
+        if direction == pred_dir:
+            evidence.append(f"[quantitative context] {detail}")
+        elif pred_dir in ("up", "down"):
+            counter.append(f"[quantitative context] {detail} (opposes model direction)")
+            quantitative_conflict = True
+    # Quantitative history can veto a conflicting model direction, but is not
+    # counted as independent supporting evidence because it overlaps momentum.
+    dec = decide(effective, technical_supporting, technical_opposing + int(quantitative_conflict),
+                 quality_ok, why, gate, has_position)
     lo, hi, method = _empirical_range(bars, cal, h, settings.band)
     invalidation = [{"type": "data_stale", "detail": "latest data becomes stale before the deadline"}]
     if pred_dir == "up" and snap.support20:
@@ -260,6 +297,8 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
     quality["reference_flags"] = ref.quality_flags
     return {
         **base,
+        "_research_notes": research_notes if role == "active" else [],
+        "decision_state": dec.state if quality_ok else "INSUFFICIENT_DATA",
         "reference_obs_id": ref.id, "reference_session": str(ref.session_date), "reference_price": ref.close,
         "reference_source": provider,
         "endpoint_session": str(endpoint) if endpoint else None,
@@ -272,13 +311,43 @@ def _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, mode
         "research_state": dec.state, "state_reason": dec.reason, "strong_sell_kind": dec.strong_sell_kind,
         "features_json": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in snap.values.items()},
         "evidence_json": evidence, "counter_evidence_json": counter,
-        "regime_json": regimes(table, bars, len(bars) - 1),
+        "regime_json": {
+            **regimes(table, bars, len(bars) - 1),
+            "research_assessments": [note.to_payload() for note in research_notes],
+        },
         "data_quality_json": quality, "invalidation_json": invalidation,
-        "provenance_json": {"provider": provider, "synthetic": ref.is_synthetic,
+        "provenance_json": {"provider": provider, "synthetic": synthetic_series,
+                            "data_status": fresh.data_status, "series_data_status": series_data_status,
+                            "freshness": fresh.state,
                             "reference_observed_at": utc_iso(ref.observed_at), "model_note": effective.note,
                             "gate": gate.source, "bars_used": len(bars), **series_rec},
-        "is_synthetic": int(ref.is_synthetic),
+        "is_synthetic": int(synthetic_series),
     }
+
+
+def _data_eligibility(fresh, bars, ref, expected, snap, calendar_problem: str) -> tuple[bool, str]:
+    """Return whether these observations can support genuine investment analysis."""
+    if any(b.is_synthetic or b.data_status == "synthetic" for b in bars):
+        return False, "synthetic data is for demonstration only"
+    if fresh.state == "unavailable":
+        return False, "data unavailable"
+    if fresh.state == "stale":
+        return False, f"data stale ({fresh.sessions_behind} sessions behind)"
+    if fresh.state == "incomplete":
+        return False, f"data critically incomplete ({len(fresh.missing_recent)} missing recent sessions)"
+    if fresh.unverified_days:
+        return False, (f"calendar unverified for {fresh.unverified_days} recent day(s); "
+                       "session completeness cannot be established")
+    if calendar_problem:
+        return False, calendar_problem
+    if ref.session_date != expected:
+        return False, (f"reference bar {ref.session_date} is not the latest completed session "
+                       f"{expected}; forecasting from it would shorten the horizon")
+    if snap.critical_missing:
+        return False, f"critical features missing: {', '.join(snap.critical_missing)}"
+    if "outlier_return" in ref.quality_flags:
+        return False, "reference bar flagged as outlier"
+    return True, ""
 
 
 def series_provenance(info: dict | None, provider: str | None) -> dict:

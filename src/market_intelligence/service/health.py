@@ -94,6 +94,25 @@ def memory_pressure_level() -> str:
     return "critical" if free < 10 else "warning" if free < 25 else "normal"
 
 
+def service_running(lock_path: Path) -> bool:
+    """Check the service's OS lock without rewriting its PID or creating a lock file."""
+    try:
+        fh = open(lock_path, "r+", encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return True
+            raise
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+    finally:
+        fh.close()
+
+
 def should_reduce(config, battery=battery_state, pressure=memory_pressure_level) -> tuple[bool, str]:
     b = battery()
     if config.reduce_on_battery and b.get("on_battery") and (b.get("percent") or 100) < 25:
@@ -105,6 +124,8 @@ def should_reduce(config, battery=battery_state, pressure=memory_pressure_level)
 
 
 def snapshot(conn: sqlite3.Connection, data_dir: Path, config) -> dict:
+    from .launchagent import status as launchagent_status
+
     state = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM service_state")}
     providers = [dict(r) for r in conn.execute(
         "SELECT provider, status, last_success_at, last_error, consecutive_failures, requests_total"
@@ -135,6 +156,8 @@ def snapshot(conn: sqlite3.Connection, data_dir: Path, config) -> dict:
         "last_discovery": max(filter(None, (state.get("last_discovery"), conn.execute(
             "SELECT max(created_at) FROM atlas_selection_runs").fetchone()[0])), default=None),
         "paused": state.get("paused") == "1",
+        "running": service_running(Path(data_dir) / "service.lock"),
+        "launchagent": launchagent_status(),
         "failures": {k[len("failures_"):]: int(v) for k, v in state.items() if k.startswith("failures_")},
         "providers": providers, "queues": queues, "counts": counts,
         "resources": {"rss_mb": memory_rss_mb(), "load_avg": [round(x, 2) for x in load if x is not None],

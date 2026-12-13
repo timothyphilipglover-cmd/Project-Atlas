@@ -401,18 +401,24 @@ PASSING = dict(improvement=0.05, calibration_error=0.01, coverage=1.0, test_samp
                calibrated=True)
 
 
-def fabricated_run(conn, spec: dict, version: str, asset_class="stock", horizon=1, criteria=None, **over):
+def fabricated_run(conn, spec: dict, version: str, asset_class="stock", horizon=1, criteria=None,
+                   dataset=None, **over):
     """TEST FIXTURE ONLY: write an evaluation run whose STORED metrics satisfy every
     declared criterion, and register a candidate that cites it. Production code has
     no way to do this; promotion mechanics tests need a passing run and the fixture
     data (honestly) never produces one."""
     run_id = f"ev_test_{version}"
     metrics = dict(PASSING, **over)
+    test_dataset = dataset or {
+        "validated": True, "eligible": True, "point_in_time": True,
+        "series": [{"data_status": "historical", "blockers": []}],
+    }
     conn.execute(
         "INSERT INTO evaluation_runs (run_id, created_at, kind, manifest_json, criteria_json, model_id,"
         " model_version, horizon, asset_class, samples, status, metrics_json, comparisons_json)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (run_id, "2025-06-30T23:00:00+00:00", "historical", json.dumps({"note": "TEST FIXTURE: fabricated"}),
+        (run_id, "2025-06-30T23:00:00+00:00",
+         "historical", json.dumps({"note": "TEST FIXTURE: fabricated", "dataset": test_dataset}),
          json.dumps(criteria or PROMOTION_CRITERIA), f"logistic_{asset_class}", version, horizon, asset_class, 800,
          "ok", json.dumps(metrics), "{}"))
     register_candidate(conn, f"logistic_{asset_class}", version,
@@ -440,9 +446,27 @@ def test_promotion_reloads_metrics_from_the_stored_run_and_takes_none_from_the_c
     assert stored == json.loads(json.dumps(res.metrics))
     with pytest.raises(TypeError):
         promote(seeded, "logistic_stock", res.registered, "tim", dict(res.metrics, **PASSING), res.run_id)
-    # the real (fixture) run does not beat the best baseline by the declared margin
-    with pytest.raises(ValueError, match="criteria not met.*improvement"):
+    # Synthetic fixture runs cannot qualify for promotion, regardless of their metrics.
+    with pytest.raises(ValueError, match="criteria not met.*validated dataset"):
         promote(seeded, "logistic_stock", res.registered, "tim")
+
+
+@pytest.mark.parametrize(("dataset", "blocker"), [
+    ({"validated": False, "eligible": True, "point_in_time": True,
+      "series": [{"data_status": "historical"}]}, "did not use a validated dataset"),
+    ({"validated": True, "eligible": False, "point_in_time": True,
+      "series": [{"data_status": "historical"}]}, "not eligible"),
+    ({"validated": True, "eligible": True, "point_in_time": False,
+      "series": [{"data_status": "historical"}]}, "not point-in-time suitable"),
+    ({"validated": True, "eligible": True, "point_in_time": True,
+      "series": [{"data_status": "synthetic"}]}, "synthetic or missing dataset series"),
+])
+def test_promotion_rejects_nonvalidated_or_synthetic_dataset(real_spec, seeded, dataset, blocker):
+    _, spec = real_spec
+    fabricated_run(seeded, spec, "unsafe", dataset=dataset)
+    with pytest.raises(ValueError, match=blocker):
+        promote(seeded, "logistic_stock", "unsafe", "tim")
+    assert seeded.execute("SELECT count(*) FROM model_promotions").fetchone()[0] == 0
 
 
 def test_stored_evaluation_results_are_write_once(real_spec, seeded):
@@ -588,7 +612,10 @@ def test_rollback_is_scoped_revokes_the_right_promotion_and_keeps_history(real_s
         rollback(seeded, "logistic_stock", "never", "try to bypass review")
 
 
-def test_engine_uses_promoted_model_with_calibrated_probabilities(real_spec, seeded):
+def test_engine_uses_promoted_model_with_calibrated_probabilities(real_spec, seeded, monkeypatch):
+    from test_forecast_engine import _nonsynthetic_test_history
+
+    _nonsynthetic_test_history(monkeypatch, "current")
     _, spec = real_spec
     fabricated_run(seeded, spec, "eng")
     promote(seeded, "logistic_stock", "eng", "tim", gate={"min_probability": 0.6, "min_supporting_groups": 2})

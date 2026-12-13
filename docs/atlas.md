@@ -71,12 +71,23 @@ bin/atlas atlas auto on|off            # let the background service apply each d
 | ▲ **BUY** (green) | STRONG_BUY | The active model's direction is up and it passed a **validated gate**: a promoted model, a calibrated probability at or above the gate the approver declared, and enough independent supporting evidence. |
 | ▼ **SELL** (red) | STRONG_SELL | The same test, downward. With a simulated position open this means "exit simulated position"; otherwise it is a bearish research view. |
 | ◆ HOLD (grey) | HOLD | You hold a simulated position, and the evidence neither validates an exit nor a stronger view. |
-| ○ NO ACTION (grey) | NO_ACTION | The default: evidence is insufficient, stale, contradictory, uncalibrated or not validated. |
+| ○ NO ACTION (grey) | NO_ACTION | The data passed eligibility checks, but the evidence or model gate does not support a validated signal. |
+| ○ INSUFFICIENT DATA (grey) | INSUFFICIENT_DATA | Required observations are missing, synthetic, stale, critically incomplete, calendar-unverified or lack critical features. No directional forecast is actionable. |
 
 - Colour is used only for validated BUY/SELL. An unvalidated lean is shown as a grey ▲/▼
   and is not a signal. A glyph and a word always accompany the colour.
 - **NOT CALIBRATED** means the model's probability has not been calibrated out of sample.
   No number is shown then, and BUY/SELL cannot occur.
+- **INSUFFICIENT DATA** is distinct from NO ACTION and takes priority when the input data
+  itself is not suitable for genuine analysis. Fixture rows remain visible as synthetic
+  demonstrations but cannot produce an actionable direction or alert. Existing historical
+  forecasts are labelled `LEGACY` for this new data-eligibility decision rather than being
+  silently reclassified from incomplete old provenance.
+- Overview ranks only current, complete, non-synthetic forecasts with six equally weighted,
+  disclosed components: trend strength, momentum, technical agreement, forecast-range
+  uncertainty, local reward/risk and data reliability. The relative score is a sorting aid,
+  not a probability, confidence estimate or recommendation. Legacy and ineligible rows are
+  excluded rather than presented as current opportunities.
 - Horizons: h1–h5 are 1–5 UTC days for crypto, and 1–5 sessions for trade.xyz markets and
   stocks. Each forecast states its exact scoring session and deadline.
 - Forecasts are immutable. Corrections are new linked revisions, and every forecast is
@@ -122,8 +133,34 @@ bin/atlas models promote logistic_crypto VERSION --approve --approved-by NAME \
   (Markets › Type, and Tracks on the asset page). Outside the underlying's hours their
   price comes from the venue's internal oracle, and the quote badge says so.
 - Calendars: `docs/calendars.md` (HLXYZ = UTC weekdays without NYSE holidays).
+- Each analysis records its provider, data status, freshness, analysis time and eligibility
+  reason. Missing or unavailable inputs, stale/incomplete series, synthetic bars, unverified
+  calendars and critical feature gaps yield INSUFFICIENT DATA. Review the asset page for its
+  latest stored bars and provider freshness; the Overview's service status reflects the
+  actual service lock, not merely the pause setting.
 
-## 5. Selected-trader research
+## 5. Analysis and model workflow
+
+```sh
+bin/atlas analyze
+bin/atlas evaluate run --class stock --horizon 1 --validated
+bin/atlas evaluate run --class crypto --horizon 1 --validated
+bin/atlas evaluate results --limit 40
+bin/atlas models list
+bin/atlas models promote logistic_stock VERSION  # dry-run review; never promotes
+```
+
+Analysis uses the instrument's classification and calendar for peer groups and volatility
+annualisation. Technical feature groups are included in the decision evidence; quantitative
+research can corroborate or veto a conflicting direction. Model evaluation uses expanding
+walk-forward folds, purging by label time, validation-only calibration and held-out tests.
+Evaluation creates a candidate only. Promotion remains a separate explicit, human-approved
+step and is blocked unless the stored dataset and model satisfy the existing checks. No model
+is promoted automatically. For a live research workflow, configure a permitted provider and
+confirm its terms and data coverage first; this repository does not treat fixtures as market
+history.
+
+## 6. Selected-trader research
 
 ```sh
 bin/atlas traders fetch 0xADDRESS --name LABEL [--days 180]

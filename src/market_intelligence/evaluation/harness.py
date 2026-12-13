@@ -20,6 +20,7 @@ from datetime import datetime
 
 from .. import __version__
 from ..analysis.features import feature_table, snapshot
+from ..analysis.instruments import instrument_type_for, periods_per_year
 from ..calendars import calendar_for, calendar_version
 from ..clock import utc_iso
 from ..data.corporate_actions import adjusted_segments
@@ -80,7 +81,8 @@ def build_samples(conn, keys, horizon, band, provider_order=("fixture",), min_ba
         for bars in segs:
             if len(bars) < min_bars + horizon:
                 continue
-            table = feature_table(bars, 252 if key.asset_class == "stock" else 365)
+            table = feature_table(
+                bars, periods_per_year(key.asset_class, key.venue, instrument_type_for(conn, key)))
             by_date = {b.session_date: b for b in bars}
             for i in range(len(bars)):
                 snap = snapshot(bars, table, i)
