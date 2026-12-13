@@ -59,7 +59,8 @@ def service(conn, clock, notifier=None, config=None, reduce=lambda c: (False, ""
 
 
 def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of="2025-06-30T23:00:00+00:00",
-                    deadline="2025-07-08T20:00:00+00:00", prob_status="calibrated", synthetic=False):
+                    deadline="2025-07-08T20:00:00+00:00", prob_status="calibrated", synthetic=False,
+                    decision_state=None):
     f = conn.execute("SELECT * FROM observations WHERE asset_id=? ORDER BY session_date DESC LIMIT 1",
                      (AAPL.asset_id,)).fetchone()
     rec = {
@@ -70,7 +71,7 @@ def strong_forecast(conn, state="STRONG_BUY", forecast_id=None, horizon=2, as_of
         "convention_version": "conv-v1", "neutral_band": 0.0, "model_id": "test", "model_version": "1",
         "model_role": "active", "feature_version": "f", "predicted_direction": "up",
         "probability_up": 0.7 if prob_status == "calibrated" else None, "probability_status": prob_status,
-        "research_state": state, "decision_state": state,
+        "research_state": state, "decision_state": decision_state or state,
         "state_reason": "validated gate", "features_json": {}, "evidence_json": ["trend +"],
         "counter_evidence_json": [], "regime_json": {},
         "data_quality_json": {"freshness": "current", "data_status": "historical"},
@@ -246,6 +247,15 @@ def test_synthetic_forecasts_never_alert(seeded):
     cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
     out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
     assert out["queued"] == 0 and out["invalid_data"] == 1 and notifier.sent == []
+
+
+def test_legacy_strong_forecasts_never_alert(seeded):
+    fid = strong_forecast(seeded, decision_state="LEGACY")
+    notifier = FakeNotifier()
+    cfg = AlertConfig(enabled=True, quiet_start="00:00", quiet_end="00:01")
+    out = evaluate(seeded, cfg, notifier, NOW.replace(hour=12))
+    assert out["queued"] == 0 and out["invalid_data"] == 1 and notifier.sent == []
+    assert seeded.execute("SELECT decision_state FROM forecasts WHERE forecast_id=?", (fid,)).fetchone()[0] == "LEGACY"
 
 
 def test_quiet_hours_suppress_delivery(seeded):

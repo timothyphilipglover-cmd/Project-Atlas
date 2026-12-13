@@ -72,9 +72,11 @@ def test_all_eleven_reported_synthetic_assets_are_ineligible(repo, conn):
     repo.add_many([AssetSpec(k.asset_class, k.venue, k.symbol, k.quote_currency) for k in SYNTHETIC_AFFECTED],
                   approve=True)
     ingest(conn, FixtureProvider(), SYNTHETIC_AFFECTED, FixedClock(NOW))
-    report = analyze(conn, SYNTHETIC_AFFECTED, NOW, settings())
+    report = analyze(conn, SYNTHETIC_AFFECTED, NOW, settings(screen_abs_roc20=0.0))
     rows = latest_forecasts(conn, limit=100)
     assert report.states == {"INSUFFICIENT_DATA": 55}
+    assert report.candidates == []
+    assert conn.execute("SELECT count(*) FROM research_candidates").fetchone()[0] == 0
     assert len(rows) == 55
     for row in rows:
         assert row["decision_state"] == "INSUFFICIENT_DATA"
@@ -350,20 +352,22 @@ def test_relative_strength_uses_same_class_peers(seeded):
     assert aa.json("features_json")["roc20"] != crypto.json("features_json")["roc20"]
 
 
-def test_candidate_queue_is_bounded(seeded):
+def test_candidate_queue_is_bounded(seeded, monkeypatch):
+    _nonsynthetic_test_history(monkeypatch, "current")
     report = analyze(seeded, [AAPL, BTC], NOW, settings(screen_abs_roc20=0.0, candidate_queue_max=1))
     assert len(report.candidates) <= 1
     statuses = [r[0] for r in seeded.execute("SELECT status FROM research_candidates")]
     assert "dropped" in statuses
 
 
-def test_candidate_queue_and_history_stay_bounded_across_runs(seeded):
+def test_candidate_queue_and_history_stay_bounded_across_runs(seeded, monkeypatch):
     """Audit A6: queued rows piled up across runs and history grew without limit."""
     from datetime import timedelta
 
     from market_intelligence.clock import utc_iso
     from market_intelligence.data.store import load_series
 
+    _nonsynthetic_test_history(monkeypatch, "current")
     s = settings(screen_abs_roc20=0.0, candidate_queue_max=1, candidate_history_max=4)
     times = [NOW - timedelta(days=40 - 3 * k) for k in range(10)]
     for t in times:

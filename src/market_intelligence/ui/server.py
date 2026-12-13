@@ -67,15 +67,20 @@ CLASS_FILTERS = {
     "etfs": {"etf_perp", "etf"}, "indices": {"index_perp"}, "commodities": {"commodity_perp"}, "fx": {"fx_perp"},
     "other": {"other_perp", "unspecified"},
 }
-STATE_FILTERS = ("all", "STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION", "INSUFFICIENT_DATA")
+STATE_FILTERS = ("all", "STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION", "INSUFFICIENT_DATA", "LEGACY")
 RANGES = {"3m": 92, "1y": 366, "all": None}
 BTC_ID = "crypto:HYPERLIQUID:BTC:USDC"
 INDEX_IDS = ("crypto:HLXYZ:SP500:USDC", "crypto:HLXYZ:XYZ100:USDC")
 
 
 def _decision_state(f):
-    state = f["decision_state"] if "decision_state" in f.keys() else "LEGACY"
-    return f["research_state"] if state == "LEGACY" else state
+    return f["decision_state"] if "decision_state" in f.keys() else "LEGACY"
+
+
+def _decision_reason(f):
+    if _decision_state(f) == "LEGACY":
+        return "pre-eligibility forecast; rerun analysis before treating it as actionable"
+    return f["state_reason"]
 
 
 class Dashboard:
@@ -156,7 +161,7 @@ class Dashboard:
         counts = {s: sum(1 for f in h1 if _decision_state(f) == s) for s in STATE_FILTERS[1:]}
         not_analysed = len(assets) - len(h1)
         grid = "".join(f"<span>{R.state_chip(st)}</span><b>{counts[st]}</b>"
-                       for st in ("STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION", "INSUFFICIENT_DATA"))
+                       for st in ("STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION", "INSUFFICIENT_DATA", "LEGACY"))
         direction = R.tile("Research direction (h1)", None, raw_value=f'<div class="counts">{grid}</div>',
                            raw_sub=[R.esc(f"{len(assets)} instruments; {not_analysed} not analysed")])
         tiles = [direction, self._market_tile(conn, "Bitcoin", (BTC_ID,), quotes, now, 365),
@@ -394,7 +399,7 @@ class Dashboard:
                  else R.data_badge(False, None, quiet=True))
                 + f'<div class="k">{R.esc(fresh.state)}'
                 + (", gaps not checked (calendar unverified)" if fresh.unverified_days else "") + "</div>")
-        state = R.state_chip(_decision_state(by_h[1]), by_h[1]["state_reason"]) if 1 in by_h else "—"
+        state = R.state_chip(_decision_state(by_h[1]), _decision_reason(by_h[1])) if 1 in by_h else "—"
         pick = (f'<input type="checkbox" name="ids" value="{html.escape(a.asset_id)}" '
                 f'aria-label="Compare {html.escape(key.symbol)}">')
         return [pick, self._sym_cell(a), R.esc(R.type_label(a.instrument_type)), price, chg, data,
@@ -580,7 +585,7 @@ class Dashboard:
                        + "</ul></details>")
         decision = _decision_state(f)
         internal = (f'<span class="k">classification {R.esc(f["research_state"])}</span>'
-                    if str(f["research_state"]).startswith("STRONG") else "")
+                    if str(decision).startswith("STRONG") else "")
         return ('<section class="horizon"><div class="head">'
                 f'<b>h{n}</b><span class="k">{span}</span>'
                 f'{R.state_chip(decision)}{internal}'
@@ -588,7 +593,7 @@ class Dashboard:
                 f'<span class="k">{R.esc(prob)}</span>'
                 f'<span class="k">model {R.esc(f["model_id"])} ({R.esc(f["model_role"])})</span></div>'
                 f'<p class="k">{R.esc(when_line)}</p>'
-                + (f"<p>{R.esc(f['state_reason'])}</p>" if f["state_reason"] and show_reason else "")
+                + (f"<p>{R.esc(_decision_reason(f))}</p>" if _decision_reason(f) and show_reason else "")
                 + ("<ul>" + "".join(f"<li>{R.esc(e)}</li>" for e in ends) + "</ul>" if ends else "")
                 + detail + "</section>")
 
@@ -601,17 +606,18 @@ class Dashboard:
         rows = []
         for (aid, h), f in sorted(latest.items(), key=lambda kv: (_decision_state(kv[1]) == "NO_ACTION",
                                                                    kv[0][0], kv[0][1])):
-            if aid not in assets or (show == "signals" and _decision_state(f) in ("NO_ACTION", "INSUFFICIENT_DATA")):
+            if aid not in assets or (show == "signals" and _decision_state(f) in
+                                     ("NO_ACTION", "INSUFFICIENT_DATA", "LEGACY")):
                 continue
             ev = f.json("evidence_json") or []
             ce = f.json("counter_evidence_json") or []
             rows.append([self._sym_cell(assets[aid]), R.esc(f"h{h}"), R.state_chip(_decision_state(f)),
                          R.direction_tag(f["predicted_direction"],
-                                         str(f["research_state"]).startswith("STRONG")),
+                                         str(_decision_state(f)).startswith("STRONG")),
                          R.esc(f"p(up) {f['probability_up']:.2f}" if f["probability_up"] is not None else
                                "NOT CALIBRATED" if f["probability_status"] == "not_calibrated"
                                else f["probability_status"]),
-                         R.esc(f["state_reason"]) + (f'<div class="k">+ {R.esc(ev[0])}</div>' if ev else "")
+                         R.esc(_decision_reason(f)) + (f'<div class="k">+ {R.esc(ev[0])}</div>' if ev else "")
                          + (f'<div class="k">− {R.esc(ce[0])}</div>' if ce else ""),
                          R.when(f["as_of"])])
             if len(rows) >= 150:

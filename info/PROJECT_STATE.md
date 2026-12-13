@@ -1056,3 +1056,14 @@ eligibility).
   without `--approve` is a dry run. Promotion requires that the existing stored metrics,
   dataset checks, and explicit human approval all pass. No automatic promotion or execution
   path was added.
+
+### Independent review follow-up
+- Legacy forecasts now remain visibly `LEGACY` in dashboard, history, alerts, and CLI;
+  their historical `research_state` values are preserved but cannot be treated as current
+  actionable decisions.
+- Research-candidate screening now requires the forecast's explicit data-eligibility
+  result and nonsynthetic data. This closes a queue leak where synthetic instruments could
+  otherwise appear as research candidates despite forecast abstention.
+- Verification after these corrections: **464 tests passed**. `macos/build-app.sh`
+  succeeded with the existing non-fatal x86_64 compatibility-pack warning. No normal
+  Atlas database was accessed or modified.

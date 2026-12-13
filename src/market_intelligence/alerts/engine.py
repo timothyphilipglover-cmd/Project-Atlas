@@ -236,7 +236,10 @@ def evaluate(conn: sqlite3.Connection, cfg: AlertConfig, notifier, now: datetime
     muted = muted_assets(conn)
     for f in latest_forecasts(conn, role="active", limit=500):
         decision = f["decision_state"] if "decision_state" in f.keys() else "LEGACY"
-        state = f["research_state"] if decision == "LEGACY" else decision
+        if decision == "LEGACY":
+            out["invalid_data"] += 1
+            continue
+        state = decision
         if state == "NO_ACTION" or (state == "HOLD" and not cfg.notify_hold):
             continue
         if state not in ALERTABLE and not (state == "HOLD" and cfg.notify_hold):

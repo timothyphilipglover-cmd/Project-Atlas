@@ -145,12 +145,18 @@ def analyze(
                 rs20 = table[-1]["roc20"] - median(peers)
             fresh = assess_freshness(conn, key, as_of, settings.provider_order, settings.stale_after)
             resolved = resolver(conn, key.asset_class)
+            candidate_eligible = False
             for h in settings.horizons:
                 for model, gate, role in models_for(resolved, key.asset_class, h):
                     models_used.add(f"{model.model_id}@{model.version}")
                     rec = _forecast_record(conn, run_id, key, provider, bars, table, fresh, rs20, model, gate,
                                            role, h, as_of, settings, key.asset_id in positions,
                                            series_info.get(key.asset_id))
+                    if role == "active":
+                        quality = rec.get("data_quality_json", {})
+                        candidate_eligible |= (
+                            quality.get("analysis_eligible") is True and not rec.get("is_synthetic", 0)
+                        )
                     notes = rec.pop("_research_notes", [])
                     if role == "active":
                         if notes:
@@ -164,7 +170,7 @@ def analyze(
                         report.states[decision] = report.states.get(decision, 0) + 1
                         if rec["predicted_direction"] == "abstain" and key.asset_id not in report.abstained:
                             report.abstained.append(key.asset_id)
-            reasons = _screen(table, settings)
+            reasons = _screen(table, settings) if candidate_eligible else []
             if reasons and bars:
                 screened.append((abs(table[-1]["roc20"] or 0), key.asset_id, reasons, bars[-1]))
         screened.sort(reverse=True)
