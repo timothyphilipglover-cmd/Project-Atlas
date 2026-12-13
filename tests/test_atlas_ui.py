@@ -20,7 +20,8 @@ from market_intelligence.data.ingest import ingest
 from market_intelligence.forecasts.engine import AnalysisSettings, analyze
 from market_intelligence.providers import FixtureProvider
 from market_intelligence.registry import AssetKey, AssetRepository, AssetSpec
-from market_intelligence.ui.server import Dashboard, _safe_return, make_server
+from market_intelligence.ui.server import Dashboard, _decision_state, _safe_return, make_server
+from market_intelligence.ui.render import horizon_strip
 
 from test_atlas import NOSLEEP, catalogue, names
 
@@ -103,8 +104,44 @@ def test_overview_states_the_default_and_never_invents_opportunities(dash):
     latest = [f for f in __import__("market_intelligence.forecasts.store", fromlist=["x"]).latest_forecasts(conn)
               if f["research_state"].startswith("STRONG")]
     if not latest:
-        assert "No validated BUY or SELL research signal" in html
+        assert "No instruments currently have eligible real, fresh, complete research data" in html
+        assert "INSUFFICIENT DATA" in html
+        assert "No instruments currently have eligible real, fresh, complete research data" in html
     assert "System health" in html and "Personal watchlist" in html and "Atlas discovered" in html
+
+
+def test_legacy_forecast_is_not_rendered_as_a_buy(dash):
+    forecast = {
+        "horizon": 1, "predicted_direction": "up", "decision_state": "LEGACY",
+        "research_state": "STRONG_BUY", "probability_up": 0.9,
+        "probability_status": "calibrated", "state_reason": "old classification",
+    }
+    assert _decision_state(forecast) == "LEGACY"
+    html = horizon_strip({1: forecast})
+    assert "LEGACY — reanalyze" in html
+    assert "STRONG_BUY" not in html
+    assert 'class="cell up strong"' not in html
+
+
+def test_settings_reports_actual_service_lock_status(dash):
+    d, conn = dash
+    html = d._service_html(conn)
+    assert "not running" in html
+    lock = __import__("market_intelligence.service.health", fromlist=["ServiceLock"]).ServiceLock(
+        d.data_dir / "service.lock").acquire()
+    try:
+        running_html = d._service_html(conn)
+        assert "not running;" not in running_html and "running;" in running_html
+    finally:
+        lock.release()
+
+
+def test_asset_page_exposes_data_status_and_integrated_research(dash):
+    d, conn = dash
+    html = d.asset(conn, AAPL.asset_id)
+    assert "INSUFFICIENT DATA" in html
+    assert "fixture" in html and "synthetic" in html.lower()
+    assert "Integrated technical and quantitative research" in html
 
 
 def test_markets_groups_search_and_filters(dash):
@@ -277,9 +314,9 @@ def test_colour_is_reserved_for_validated_states():
     class F(dict):
         pass
 
-    lean = F(predicted_direction="up", research_state="NO_ACTION", probability_up=None,
+    lean = F(predicted_direction="up", research_state="NO_ACTION", decision_state="NO_ACTION", probability_up=None,
              probability_status="not_calibrated", state_reason="research gate not validated")
-    strong = F(lean, research_state="STRONG_BUY")
+    strong = F(lean, research_state="STRONG_BUY", decision_state="STRONG_BUY")
     assert 'class="cell up"' in R.horizon_strip({1: lean})           # grey by CSS (no .strong)
     assert 'class="cell up strong"' in R.horizon_strip({1: strong})
     assert 'class="muted"' in R.direction_tag("up") and 'class="bull"' in R.direction_tag("up", True)

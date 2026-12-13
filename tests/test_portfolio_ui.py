@@ -201,7 +201,7 @@ def test_pages_render_seeded_data(seeded, tmp_path):
         assert code == 200 and "SYNTHETIC" in html and AAPL.asset_id in html
         assert "PERSONAL WATCHLIST — 40" in html and "ATLAS DISCOVERED — 10" in html
         code, asset = get(url + f"/asset?asset_id={AAPL.asset_id}")
-        assert code == 200 and "Research (horizons 1–5)" in asset and "NO ACTION" in asset
+        assert code == 200 and "Research (horizons 1–5)" in asset and "INSUFFICIENT DATA" in asset
         code, acc = get(url + "/accuracy")
         assert code == 200 and "walk-forward" in acc
         code, port = get(url + "/portfolio")

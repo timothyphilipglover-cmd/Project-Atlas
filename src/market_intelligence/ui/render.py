@@ -163,7 +163,9 @@ NAV = [("/", "Overview"), ("/markets", "Markets"), ("/intelligence", "Intelligen
        ("/performance", "Performance"), ("/settings", "Settings")]
 
 STATE_DISPLAY = {"STRONG_BUY": ("BUY", "bull", "▲"), "STRONG_SELL": ("SELL", "bear", "▼"),
-                 "HOLD": ("HOLD", "hold", "◆"), "NO_ACTION": ("NO ACTION", "none", "○")}
+                 "HOLD": ("HOLD", "hold", "◆"), "NO_ACTION": ("NO ACTION", "none", "○"),
+                 "INSUFFICIENT_DATA": ("INSUFFICIENT DATA", "none", "○"),
+                 "LEGACY": ("LEGACY — reanalyze", "none", "·")}
 
 TYPE_LABEL = {"crypto_perp": "Crypto perp", "equity_perp": "Stock perp", "etf_perp": "ETF perp",
               "index_perp": "Index perp", "commodity_perp": "Commodity perp", "fx_perp": "FX perp",
@@ -332,13 +334,14 @@ def horizon_strip(forecasts: dict) -> str:
         else:
             d = f["predicted_direction"]
             cls, glyph = (d, _GLYPH[d]) if d in _GLYPH else ("none", "·")
-            if str(f["research_state"]).startswith("STRONG"):
+            state = f.get("decision_state", "LEGACY")
+            if str(state).startswith("STRONG"):
                 cls += " strong"
             prob = (f", p(up) {f['probability_up']:.2f} calibrated" if f["probability_up"] is not None
                     else ", NOT CALIBRATED" if f["probability_status"] == "not_calibrated"
                     else f", {str(f['probability_status']).replace('_', ' ')}")
             reason = f["state_reason"] or ""
-            shown = STATE_DISPLAY.get(f["research_state"], (f["research_state"],))[0]
+            shown = STATE_DISPLAY.get(state, (state,))[0]
             label = f"h{h}: {d}{prob}; {shown}" + (f"; {reason}" if reason else "")
         cells.append(f'<span class="cell {cls}" role="img" aria-label="{html.escape(label)}" '
                      f'title="{html.escape(label)}">{glyph}</span>')

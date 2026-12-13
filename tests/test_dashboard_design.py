@@ -37,7 +37,7 @@ def test_markets_shows_all_five_horizons_with_reasons(dash):
     html = d.markets(conn)
     assert html.count('class="strip"') == 2                      # one strip per asset
     assert html.count('role="img" aria-label="h') == 10            # h1..h5 each (legend cells are hidden)
-    assert "calendar cannot establish the endpoint" in html       # XTKS abstention explained
+    assert "synthetic data is for demonstration only" in html     # synthetic status takes priority
     assert 'aria-label="h1: ' in html
 
 
@@ -64,12 +64,12 @@ def test_asset_page_explains_forecasts_in_words(dash):
     d, conn = dash
     html = d.asset(conn, AAPL.asset_id)
     assert "&quot;detail&quot;" not in html and '{"' not in html  # no raw JSON
-    assert "Ends if" in html                                       # invalidation as sentences
+    assert "synthetic data is for demonstration only" in html
     assert "2025-06-30" in html and "2024-01-02" not in html       # default window is one year
     full = d.asset(conn, AAPL.asset_id, "all")
     assert "2024-01-02" in full and "2025-06-30" in full           # chart date labels, full range
     toyota = d.asset(conn, TOYOTA.asset_id)
-    assert "calendar cannot establish the endpoint" in toyota
+    assert "synthetic data is for demonstration only" in toyota
     assert "unverified" in toyota
 
 

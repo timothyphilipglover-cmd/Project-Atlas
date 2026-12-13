@@ -3,6 +3,19 @@ import json
 import pytest
 
 from market_intelligence.cli import EXIT, main
+from market_intelligence.cli_forecast import _fmt
+
+
+def test_legacy_forecast_cli_format_is_not_actionable():
+    forecast = {
+        "asset_id": "stock:XNAS:AAPL:USD", "horizon": 1, "horizon_unit": "session",
+        "predicted_direction": "up", "probability_up": 0.9, "probability_status": "calibrated",
+        "decision_state": "LEGACY", "research_state": "STRONG_BUY",
+        "range_low": None, "range_high": None, "is_synthetic": 0,
+    }
+    output = _fmt(forecast)
+    assert "LEGACY" in output
+    assert "STRONG_BUY" not in output
 
 
 @pytest.fixture

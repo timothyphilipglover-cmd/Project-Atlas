@@ -34,14 +34,15 @@ def _fmt(f) -> str:
     p = "-" if f["probability_up"] is None else f"{f['probability_up']:.2f}"
     rng = f" [{f['range_low']:.2f}–{f['range_high']:.2f}]" if f["range_low"] is not None else ""
     synth = " SYNTHETIC" if f["is_synthetic"] else ""
+    state = f.get("decision_state", "LEGACY")
     return (f"{f['asset_id']:<28} h{f['horizon']}{f['horizon_unit'][:3]:<4} {f['predicted_direction']:<7}"
-            f" p_up={p} ({f['probability_status']}) {f['research_state']:<10}{rng}{synth}")
+            f" p_up={p} ({f['probability_status']}) {state:<20}{rng}{synth}")
 
 
 def cmd_forecast_list(ctx) -> int:
     rows = latest_forecasts(ctx.conn, ctx.args.asset, limit=ctx.args.limit)
     if ctx.args.state:
-        rows = [r for r in rows if r["research_state"] == ctx.args.state]
+        rows = [r for r in rows if r.get("decision_state", "LEGACY") == ctx.args.state]
     data = [r.to_dict() for r in rows]
     ctx.emit(data, "\n".join(_fmt(d) for d in data) or "no forecasts yet — run `mi analyze`")
     return 0
@@ -55,13 +56,16 @@ def cmd_forecast_show(ctx) -> int:
         print(f"error: no forecast {ctx.args.forecast_id}", file=__import__("sys").stderr)
         return 9
     d = f.to_dict()
+    state = d.get("decision_state", "LEGACY")
+    reason = ("pre-eligibility forecast; rerun analysis before treating it as actionable"
+              if state == "LEGACY" else d["state_reason"])
     text = [
         f"forecast {d['forecast_id']}  (immutable record; research/simulation only)",
         f"asset {d['asset_id']}  horizon {d['horizon']} {d['horizon_unit']}  model {d['model_id']}@{d['model_version']}",
         f"as of {d['as_of']}  reference {d['reference_session']} close {d['reference_price']}"
         f" via {d['reference_source']}" + ("  [SYNTHETIC]" if d["is_synthetic"] else ""),
         f"direction {d['predicted_direction']}  probability_up {d['probability_up']} ({d['probability_status']})",
-        f"state {d['research_state']}  because {d['state_reason']}"
+        f"state {state}  because {reason}"
         + (f"  ({d['strong_sell_kind']})" if d["strong_sell_kind"] else ""),
         f"endpoint session {d['endpoint_session']}  deadline {d['evaluation_deadline']}  band ±{d['neutral_band']}",
         f"expected range {d['range_low']}–{d['range_high']} ({d['range_method'] or 'unavailable'})",

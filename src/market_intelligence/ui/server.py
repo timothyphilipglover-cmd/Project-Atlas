@@ -38,6 +38,8 @@ from .. import calendars
 from ..alerts import engine as alerts
 from ..analysis.context import regimes
 from ..analysis.features import feature_table, snapshot
+from ..analysis.instruments import instrument_type_for, periods_per_year
+from ..analysis.ranking import rank_opportunities
 from ..atlas import allocation, selection
 from ..atlas.identities import identity_for
 from ..calendars import calendar_for
@@ -65,10 +67,20 @@ CLASS_FILTERS = {
     "etfs": {"etf_perp", "etf"}, "indices": {"index_perp"}, "commodities": {"commodity_perp"}, "fx": {"fx_perp"},
     "other": {"other_perp", "unspecified"},
 }
-STATE_FILTERS = ("all", "STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION")
+STATE_FILTERS = ("all", "STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION", "INSUFFICIENT_DATA", "LEGACY")
 RANGES = {"3m": 92, "1y": 366, "all": None}
 BTC_ID = "crypto:HYPERLIQUID:BTC:USDC"
 INDEX_IDS = ("crypto:HLXYZ:SP500:USDC", "crypto:HLXYZ:XYZ100:USDC")
+
+
+def _decision_state(f):
+    return f["decision_state"] if "decision_state" in f.keys() else "LEGACY"
+
+
+def _decision_reason(f):
+    if _decision_state(f) == "LEGACY":
+        return "pre-eligibility forecast; rerun analysis before treating it as actionable"
+    return f["state_reason"]
 
 
 class Dashboard:
@@ -146,10 +158,10 @@ class Dashboard:
         latest = self._latest(conn)
         quotes = latest_quotes(conn, now)
         h1 = [latest[(a.asset_id, 1)] for a in assets if (a.asset_id, 1) in latest]
-        counts = {s: sum(1 for f in h1 if f["research_state"] == s) for s in STATE_FILTERS[1:]}
+        counts = {s: sum(1 for f in h1 if _decision_state(f) == s) for s in STATE_FILTERS[1:]}
         not_analysed = len(assets) - len(h1)
         grid = "".join(f"<span>{R.state_chip(st)}</span><b>{counts[st]}</b>"
-                       for st in ("STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION"))
+                       for st in ("STRONG_BUY", "STRONG_SELL", "HOLD", "NO_ACTION", "INSUFFICIENT_DATA", "LEGACY"))
         direction = R.tile("Research direction (h1)", None, raw_value=f'<div class="counts">{grid}</div>',
                            raw_sub=[R.esc(f"{len(assets)} instruments; {not_analysed} not analysed")])
         tiles = [direction, self._market_tile(conn, "Bitcoin", (BTC_ID,), quotes, now, 365),
@@ -189,8 +201,11 @@ class Dashboard:
         health_rows = R.facts([
             ("Providers", R.esc(prov)),
             ("Last analysis", R.esc(R.when(snap["last_analysis"]))),
-            ("Background service", R.esc(("paused" if snap["paused"] else "active")
-                                         + f", last tick {R.when(snap['last_tick'])}")),
+            ("Background service", R.esc(
+                ("running" if snap["running"] else "not running")
+                + ("; paused" if snap["paused"] else "")
+                + f", last tick {R.when(snap['last_tick'])}; LaunchAgent "
+                + ("installed" if snap["launchagent"]["installed"] else "not installed"))),
             ("Notifications", R.esc(("on" if snap["alerts_enabled"] else "off") + f"; permission {perm['status']}")),
             ("This process", R.esc(f"{res['rss_mb']} MB resident; load "
                                    f"{', '.join(map(str, res['load_avg'])) or '—'}")),
@@ -226,14 +241,16 @@ class Dashboard:
 
     def _vol_tile(self, conn, now):
         parts = []
-        for aid, periods in ((BTC_ID, 365), (INDEX_IDS[0], 252)):
+        for aid in (BTC_ID, INDEX_IDS[0]):
+            key = AssetKey.from_id(aid)
+            periods = periods_per_year(key.asset_class, key.venue, instrument_type_for(conn, key))
             _, bars = self._series(conn, aid, now)
             cur, pct = self._rv_pctile(bars, periods) if bars else (None, None)
             if cur is None:
                 continue
             level = ("" if pct is None else " — high for this asset" if pct >= 0.8
                      else " — low for this asset" if pct <= 0.2 else " — normal for this asset")
-            parts.append(f"{AssetKey.from_id(aid).symbol}: {cur:.0%} annualised (20 sessions){level}")
+            parts.append(f"{key.symbol}: {cur:.0%} annualised (20 sessions){level}")
         return R.tile("Volatility", None if not parts else parts[0].split(":")[1].split(" annual")[0].strip(),
                       parts or ["needs 21 stored bars of BTC or SP500"])
 
@@ -246,38 +263,39 @@ class Dashboard:
                       ["last successful ingest", ", ".join(f"{n} {k}" for k, n in states.items() if n) + " quotes"])
 
     def _opportunities(self, conn, assets, latest, quotes, now) -> str:
-        """Validated BUY/SELL only, ranked by calibrated edge, then the model's resolved hit rate for
-        that asset class and horizon, then net evidence — never by an invented confidence."""
-        acc = {(g["asset_class"], g["horizon"], g["model"]): g["report"] for g in accuracy_by_segment(conn)}
         by_id = {a.asset_id: a for a in assets}
-        rows = []
+        items = []
         for (aid, h), f in latest.items():
-            if aid not in by_id or f["research_state"] not in ("STRONG_BUY", "STRONG_SELL"):
+            if aid not in by_id or h != 1:
                 continue
-            edge = abs(f["probability_up"] - 0.5) if f["probability_up"] is not None else 0.0
-            rep = next((r for (cls, hh, m), r in acc.items() if cls == f["asset_class"] and hh == h
-                        and str(m).startswith(str(f["model_id"]))), None)
-            hit = rep.accuracy if rep and rep.evaluated else None
-            net = len(f.json("evidence_json") or []) - len(f.json("counter_evidence_json") or [])
-            rows.append(((edge, hit or 0.0, net), aid, h, f, rep))
-        if not rows:
-            return ('<p class="empty">No validated BUY or SELL research signal at the moment. Every instrument is '
-                    "on HOLD or NO ACTION until the evidence passes a validated gate.</p>")
-        rows.sort(key=lambda r: r[0], reverse=True)
+            fresh = assess_freshness(conn, AssetKey.from_id(aid), now, self.config.providers.enabled,
+                                     self.config.data.stale_after_periods)
+            items.append({"asset": by_id[aid], "forecast": f.to_dict(),
+                          "freshness": fresh.state})
+        ranked = rank_opportunities(items)
+        if not ranked:
+            return ('<p class="empty">No instruments currently have eligible real, fresh, complete research data. '
+                    "Synthetic, stale, unavailable, legacy, and incomplete analyses are excluded.</p>")
         out = []
-        for _, aid, h, f, rep in rows[:10]:
-            a = by_id[aid]
-            q = quotes.get(aid)
-            unit = "session" if f["horizon_unit"] == "session" else "day"
-            strength = (f"p(up) {f['probability_up']:.2f} calibrated" if f["probability_up"] is not None
-                        else "NOT CALIBRATED")
-            track = (f"{rep.accuracy:.0%} of {rep.evaluated} scored" if rep and rep.evaluated else "no track record")
-            out.append([self._sym_cell(a), R.esc(R.type_label(a.instrument_type)),
-                        R.esc(R.fmt_price(f["reference_price"])) + f'<div class="k">{R.esc(f["reference_source"])}'
-                        + "</div>", R.state_chip(f["research_state"]), R.esc(strength),
-                        R.esc(f"{h} {unit}{'s' if h > 1 else ''}"), R.esc(track),
-                        R.quote_badge(q["state"] if q else None)])
-        return R.table(["Asset", "Type", "Reference", "State", "Strength", "Horizon", "Model record", "Quote"], out)
+        for item in ranked:
+            a, f = item["asset"], item["forecast"]
+            quality = f.get("data_quality_json") or {}
+            if isinstance(quality, str):
+                quality = json.loads(quality)
+            why = "; ".join(item["explanation"])
+            out.append([
+                R.esc(item["rank"]), self._sym_cell(a), R.esc(R.type_label(a.instrument_type)),
+                R.state_chip(f["decision_state"]), R.esc(f["state_reason"]),
+                R.esc(f"{item['score']:.1f} / 100 · relative rank, not confidence"),
+                R.esc(why),
+                R.esc(f"{f['reference_source']} · {quality['data_status']}"),
+                R.esc(quality["freshness"]), R.when(f["as_of"]),
+            ])
+        return ('<p class="k">Ranks all eligible instruments using equally weighted trend strength, momentum, '
+                'technical agreement, historical range width, local reward/risk and data reliability. The score '
+                'is not a probability, confidence estimate or signal.</p>'
+                + R.table(["Rank", "Asset", "Instrument", "Decision", "Reason", "Rank score", "Why ranked",
+                           "Data source", "Freshness", "Analysis as of"], out))
 
     # -- Markets ---------------------------------------------------------------
     def markets(self, conn, params: dict | None = None, flash: str | None = None) -> str:
@@ -304,7 +322,7 @@ class Dashboard:
                 if CLASS_FILTERS[cls] and a.instrument_type not in CLASS_FILTERS[cls]:
                     continue
                 by_h = {h: latest[(a.asset_id, h)] for h in range(1, 6) if (a.asset_id, h) in latest}
-                if state != "all" and not any(f["research_state"] == state for f in by_h.values()):
+                if state != "all" and not any(_decision_state(f) == state for f in by_h.values()):
                     continue
                 hay = " ".join([a.symbol, a.name or "", a.underlying or "", a.asset_id]).lower()
                 if q and q not in hay:
@@ -381,7 +399,7 @@ class Dashboard:
                  else R.data_badge(False, None, quiet=True))
                 + f'<div class="k">{R.esc(fresh.state)}'
                 + (", gaps not checked (calendar unverified)" if fresh.unverified_days else "") + "</div>")
-        state = R.state_chip(by_h[1]["research_state"], by_h[1]["state_reason"]) if 1 in by_h else "—"
+        state = R.state_chip(_decision_state(by_h[1]), _decision_reason(by_h[1])) if 1 in by_h else "—"
         pick = (f'<input type="checkbox" name="ids" value="{html.escape(a.asset_id)}" '
                 f'aria-label="Compare {html.escape(key.symbol)}">')
         return [pick, self._sym_cell(a), R.esc(R.type_label(a.instrument_type)), price, chg, data,
@@ -410,7 +428,7 @@ class Dashboard:
             for b in bars:
                 peak = max(peak, b.close)
                 mdd = min(mdd, b.close / peak - 1)
-            periods = 365 if key.asset_class == "crypto" and key.venue != "HLXYZ" else 252
+            periods = periods_per_year(key.asset_class, key.venue, instrument_type_for(conn, key))
             rows.append([self._sym_link(key.asset_id), R.change(bars[-1].close / base - 1),
                          R.esc(f"{self._rv(bars, 20, periods):.0%}" if self._rv(bars, 20, periods) else "—"),
                          R.change(mdd), R.esc(f"{bars[0].session_date} → {bars[-1].session_date}, {len(bars)} bars")])
@@ -498,7 +516,8 @@ class Dashboard:
              R.esc(R.fmt_price(h["reference_price"]))] for h in hist])
         feats = ""
         if len(all_bars) >= 60:
-            table_f = feature_table(all_bars, 252 if key.asset_class == "stock" else 365)
+            table_f = feature_table(all_bars, periods_per_year(
+                key.asset_class, key.venue, instrument_type_for(conn, key)))
             snap = snapshot(all_bars, table_f, len(all_bars) - 1)
             reg = regimes(table_f, all_bars, len(all_bars) - 1)
             feats = (R.table(["Indicator", "Value"], [[R.esc(name), R.esc(R.fmt_num(val, 4)) if val is not None
@@ -508,7 +527,7 @@ class Dashboard:
         seg = "".join(f'<a href="/asset?asset_id={quote(a.asset_id)}&range={k}"'
                       + (' aria-current="true"' if k == rng else "") + f">{k.upper()}</a>" for k in RANGES)
         h1 = next((f for f in forecasts if f["horizon"] == 1 and f["model_role"] == "active"), None)
-        body = (f'<h1>{R.esc(key.symbol)} {R.state_chip(h1["research_state"]) if h1 else ""}'
+        body = (f'<h1>{R.esc(key.symbol)} {R.state_chip(_decision_state(h1)) if h1 else ""}'
                 f'{R.synthetic_badge(all_bars[-1].is_synthetic if all_bars else False)}</h1>'
                 f'<p class="k">{R.esc(a.name or key.symbol)} · <a href="/markets">← Markets</a></p>' + facts
                 + f'<h2>Price</h2><p class="row"><span class="seg">{seg}</span></p>' + chart
@@ -543,6 +562,7 @@ class Dashboard:
             when_line = "No endpoint."
         evidence = f.json("evidence_json") or []
         counter = f.json("counter_evidence_json") or []
+        regime = f.json("regime_json") or {}
         directional = f["predicted_direction"] in ("up", "down")
         ends = R.invalidation_text(f.json("invalidation_json")) if directional else []
         detail = ""
@@ -551,17 +571,29 @@ class Dashboard:
                       + ("<p class=\"k\">For</p><ul>" + "".join(f"<li>{R.esc(e)}</li>" for e in evidence) + "</ul>"
                          if evidence else "")
                       + ("<p class=\"k\">Against</p><ul>" + "".join(f"<li>{R.esc(c)}</li>" for c in counter)
-                         + "</ul>" if counter else "") + "</details>")
+                      + "</ul>" if counter else "") + "</details>")
+        assessments = regime.get("research_assessments", [])
+        if assessments:
+            detail += ('<details><summary>Integrated technical and quantitative research</summary><ul>'
+                       + "".join(
+                        f"<li><b>{R.esc(note['module'])} · {R.esc(note['status'])}</b>"
+                        + (f" · {R.esc(note['direction'])}" if note.get("direction") != "unknown" else "")
+                        + (f": {R.esc('; '.join(note['evidence'] + note['counter_evidence']))}"
+                           if note.get("evidence") or note.get("counter_evidence") else "")
+                        + (f" — {R.esc(note['note'])}" if note.get("note") else "")
+                        + "</li>" for note in assessments)
+                       + "</ul></details>")
+        decision = _decision_state(f)
         internal = (f'<span class="k">classification {R.esc(f["research_state"])}</span>'
-                    if str(f["research_state"]).startswith("STRONG") else "")
+                    if str(decision).startswith("STRONG") else "")
         return ('<section class="horizon"><div class="head">'
                 f'<b>h{n}</b><span class="k">{span}</span>'
-                f'{R.state_chip(f["research_state"])}{internal}'
-                f'{R.direction_tag(f["predicted_direction"], str(f["research_state"]).startswith("STRONG"))}'
+                f'{R.state_chip(decision)}{internal}'
+                f'{R.direction_tag(f["predicted_direction"], str(decision).startswith("STRONG"))}'
                 f'<span class="k">{R.esc(prob)}</span>'
                 f'<span class="k">model {R.esc(f["model_id"])} ({R.esc(f["model_role"])})</span></div>'
                 f'<p class="k">{R.esc(when_line)}</p>'
-                + (f"<p>{R.esc(f['state_reason'])}</p>" if f["state_reason"] and show_reason else "")
+                + (f"<p>{R.esc(_decision_reason(f))}</p>" if _decision_reason(f) and show_reason else "")
                 + ("<ul>" + "".join(f"<li>{R.esc(e)}</li>" for e in ends) + "</ul>" if ends else "")
                 + detail + "</section>")
 
@@ -572,19 +604,20 @@ class Dashboard:
         latest = self._latest(conn)
         assets = {a.asset_id: a for a in AssetRepository(conn).list()}
         rows = []
-        for (aid, h), f in sorted(latest.items(), key=lambda kv: (kv[1]["research_state"] == "NO_ACTION",
+        for (aid, h), f in sorted(latest.items(), key=lambda kv: (_decision_state(kv[1]) == "NO_ACTION",
                                                                    kv[0][0], kv[0][1])):
-            if aid not in assets or (show == "signals" and f["research_state"] == "NO_ACTION"):
+            if aid not in assets or (show == "signals" and _decision_state(f) in
+                                     ("NO_ACTION", "INSUFFICIENT_DATA", "LEGACY")):
                 continue
             ev = f.json("evidence_json") or []
             ce = f.json("counter_evidence_json") or []
-            rows.append([self._sym_cell(assets[aid]), R.esc(f"h{h}"), R.state_chip(f["research_state"]),
+            rows.append([self._sym_cell(assets[aid]), R.esc(f"h{h}"), R.state_chip(_decision_state(f)),
                          R.direction_tag(f["predicted_direction"],
-                                         str(f["research_state"]).startswith("STRONG")),
+                                         str(_decision_state(f)).startswith("STRONG")),
                          R.esc(f"p(up) {f['probability_up']:.2f}" if f["probability_up"] is not None else
                                "NOT CALIBRATED" if f["probability_status"] == "not_calibrated"
                                else f["probability_status"]),
-                         R.esc(f["state_reason"]) + (f'<div class="k">+ {R.esc(ev[0])}</div>' if ev else "")
+                         R.esc(_decision_reason(f)) + (f'<div class="k">+ {R.esc(ev[0])}</div>' if ev else "")
                          + (f'<div class="k">− {R.esc(ce[0])}</div>' if ce else ""),
                          R.when(f["as_of"])])
             if len(rows) >= 150:
@@ -904,15 +937,16 @@ class Dashboard:
 
     def _service_html(self, conn) -> str:
         snap = health.snapshot(conn, self.data_dir, self.config)
-        la = __import__("market_intelligence.service.launchagent", fromlist=["status"]).status()
         btn = self._btn("resume", "Resume", "/settings#service") if snap["paused"] else \
             self._btn("pause", "Pause", "/settings#service")
         return R.facts([
-            ("Status", R.esc(("paused" if snap["paused"] else "active") + f"; last tick {R.when(snap['last_tick'])}; "
+            ("Status", R.esc(("running" if snap["running"] else "not running")
+                             + ("; paused" if snap["paused"] else "")
+                             + f"; last tick {R.when(snap['last_tick'])}; "
                              f"last ingest {R.when(snap['last_ingest'])}; last discovery "
                              f"{R.when(snap.get('last_discovery'))}") + " " + btn + " "
              + self._btn("analyze", "Run analysis now", "/settings#service")),
-            ("Start at login", R.esc(("installed" if la.get("installed") else "not installed")
+            ("Start at login", R.esc(("installed" if snap["launchagent"].get("installed") else "not installed")
                                      + " — install with: bin/atlas service install --approve; remove with: "
                                        "bin/atlas service uninstall. Closing this window does not stop monitoring.")),
             ("Failures", R.esc(", ".join(f"{k} {v}" for k, v in snap["failures"].items() if v) or "none")),

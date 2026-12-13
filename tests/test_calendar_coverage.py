@@ -159,7 +159,10 @@ def test_endpoint_crosses_holiday_and_deadline_uses_early_close(repo, conn):
     assert by_h[2]["evaluation_deadline"] == "2025-11-28T18:00:00+00:00"
 
 
-def test_missing_latest_bar_abstains_instead_of_shortening_the_horizon(repo, conn):
+def test_missing_latest_bar_abstains_instead_of_shortening_the_horizon(repo, conn, monkeypatch):
+    from test_forecast_engine import _nonsynthetic_test_history
+
+    _nonsynthetic_test_history(monkeypatch, "current")
     add(repo, AAPL)
     now = utc(2025, 6, 30, 23)
     ingest(conn, FixtureProvider(), [AAPL], FixedClock(now), end=date(2025, 6, 27))
@@ -172,7 +175,10 @@ def test_missing_latest_bar_abstains_instead_of_shortening_the_horizon(repo, con
     assert "latest completed session" in h1["state_reason"]
 
 
-def test_unverified_exchange_forecasts_abstain_without_endpoint(repo, conn):
+def test_unverified_exchange_forecasts_abstain_without_endpoint(repo, conn, monkeypatch):
+    from test_forecast_engine import _nonsynthetic_test_history
+
+    _nonsynthetic_test_history(monkeypatch, "current")
     add(repo, TOYOTA)
     now = utc(2025, 6, 30, 23)
     ingest(conn, FixtureProvider(), [TOYOTA], FixedClock(now))
@@ -180,6 +186,7 @@ def test_unverified_exchange_forecasts_abstain_without_endpoint(repo, conn):
     rows = latest_forecasts(conn)
     assert len(rows) == 5 and {r["predicted_direction"] for r in rows} == {"abstain"}
     assert {r["endpoint_session"] for r in rows} == {None}
+    assert all(r["decision_state"] == "INSUFFICIENT_DATA" for r in rows)
     assert all("calendar" in r["state_reason"] for r in rows)
 
 
